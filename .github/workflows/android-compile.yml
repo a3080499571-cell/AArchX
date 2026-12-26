@@ -1,0 +1,38 @@
+name: android-compile
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+          add-to-path: false
+
+      - name: Compile AArchX core modules for Android (bionic)
+        run: |
+          ndk="${{ steps.ndk.outputs.ndk-path }}"
+          cc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          echo "cc=$cc"; "$cc" --version | head -1
+          mkdir -p /tmp/obj
+          fail=0
+          for f in decode a64emit flags flags_live interp interp_sse interp_ext x87 jit mem cpu loader tcache vm; do
+            if "$cc" -target aarch64-linux-android24 -march=armv8.1-a -O2 -Iinclude -c "src/$f.c" -o "/tmp/obj/$f.o" 2>"/tmp/obj/$f.err"; then
+              echo "OK   $f ($(stat -c%s /tmp/obj/$f.o) bytes)"
+            else
+              echo "FAIL $f"; head -20 "/tmp/obj/$f.err"; fail=$((fail+1))
+            fi
+          done
+          echo "=== failed=$fail ==="
+          if [ "$fail" -ne 0 ]; then exit 1; fi
+          ls -l /tmp/obj/*.o | wc -l
