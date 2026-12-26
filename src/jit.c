@@ -29874,6 +29874,16 @@ OcerzJit *ocerz_jit_create(struct OcerzVM *vm)
     if (!jit)
         return NULL;
     jit->vm = vm;
+    {
+        int tso = (int)__atomic_load_n(&vm->tso_mode, __ATOMIC_RELAXED);
+        if (tso == OCERZ_TSO_ORDERED) {
+            vm->jit_ordered_required = 1;
+            vm->jit_plain_mem = 0;
+        } else if (tso == OCERZ_TSO_RELAXED) {
+            vm->jit_ordered_required = 0;
+            vm->jit_plain_mem = 1;
+        }
+    }
     jit->plain_mem = !vm->jit_ordered_required &&
         (vm->jit_plain_mem || getenv("OCERZ_PLAIN_MEM") != NULL);
     for (int k = 0; k < 2; k++)
@@ -31275,6 +31285,8 @@ static void sr_uncounted(void)
 
 void ocerz_jit_thread_appears(struct OcerzVM *vm)
 {
+    if (vm && __atomic_load_n(&vm->tso_mode, __ATOMIC_RELAXED) == OCERZ_TSO_RELAXED)
+        return;   /* relaxed: keep plain memory although a second thread runs */
     if (g_sr && vm && vm->jit)
         return;
     ocerz_jit_require_ordered(vm);
@@ -31290,6 +31302,8 @@ void ocerz_jit_note_inherit_share(void) { __atomic_store_n(&g_sr_inherit_share, 
    its target still runs and answers. */
 void ocerz_jit_guest_suspends(struct OcerzVM *vm)
 {
+    if (vm && __atomic_load_n(&vm->tso_mode, __ATOMIC_RELAXED) == OCERZ_TSO_RELAXED)
+        return;
     if (g_sr && vm && vm->jit && !g_sr_sticky)
         ocerz_jit_require_ordered(vm);
 }
@@ -31332,9 +31346,42 @@ void ocerz_jit_hwtso_lost(struct OcerzVM *vm)
 
 void ocerz_jit_fork_appears(struct OcerzVM *vm)
 {
+    if (vm && __atomic_load_n(&vm->tso_mode, __ATOMIC_RELAXED) == OCERZ_TSO_RELAXED)
+        return;
     if (g_sr && vm && vm->jit && !__atomic_load_n(&g_sr_inherit_share, __ATOMIC_SEQ_CST))
         return;
     ocerz_jit_require_ordered(vm);
+}
+
+/* The memory-ordering policy of the process.  Three settings, set once before
+ * the first guest instruction runs:
+ *   OCERZ_TSO_ADAPTIVE (0)  plain memory for one thread, ordered once a second
+ *                           thread runs guest code (what AArchX always did);
+ *   OCERZ_TSO_RELAXED  (1)  plain always: fastest, multi-threaded programs may
+ *                           see stores appear out of order;
+ *   OCERZ_TSO_ORDERED  (2)  x86 TSO from the start: correct for every program,
+ *                           pays the ordering on each shared access.
+ * A process that is already ordered never goes back to plain. */
+void ocerz_jit_set_tso_mode(struct OcerzVM *vm, int mode)
+{
+    if (!vm)
+        return;
+    if (mode < OCERZ_TSO_ADAPTIVE || mode > OCERZ_TSO_ORDERED)
+        return;
+    int was = (int)__atomic_load_n(&vm->tso_mode, __ATOMIC_RELAXED);
+    __atomic_store_n(&vm->tso_mode, mode, __ATOMIC_RELEASE);
+    if (mode == OCERZ_TSO_ORDERED && was != OCERZ_TSO_ORDERED) {
+        vm->jit_ordered_required = 1;
+        vm->jit_plain_mem = 0;
+    } else if (mode == OCERZ_TSO_RELAXED && !vm->jit) {
+        vm->jit_ordered_required = 0;
+        vm->jit_plain_mem = 1;
+    }
+}
+
+int ocerz_jit_tso_mode(const struct OcerzVM *vm)
+{
+    return vm ? (int)__atomic_load_n(&vm->tso_mode, __ATOMIC_RELAXED) : OCERZ_TSO_ADAPTIVE;
 }
 
 void ocerz_jit_require_ordered(struct OcerzVM *vm)
@@ -31494,6 +31541,8 @@ void ocerz_jit_start_ordered(struct OcerzVM *vm)
     /* the single runner starts plain and keeps both; under hardware TSO it does not run (ocerz_jit_create) */
     if (!vm || g_sr || (ENV_ON("OCERZ_SINGLE_RUNNER") && !__atomic_load_n(&ocerz_hwtso_on, __ATOMIC_ACQUIRE)))
         return;
+    if (__atomic_load_n(&vm->tso_mode, __ATOMIC_RELAXED) == OCERZ_TSO_RELAXED)
+        return;   /* relaxed: the whole run stays plain */
     vm->jit_plain_mem = 0;
     OcerzJit *jit = vm->jit;
     if (!jit)
