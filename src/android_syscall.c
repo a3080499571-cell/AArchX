@@ -60,6 +60,8 @@ static void *guest_ptr(uint64_t gaddr)
     return ocerz_g2h(gaddr);
 }
 
+int ocerz_android_bridge_call(int number, OcerzCPU *cpu);
+
 static int android_bsdthread_create(OcerzVM *vm, OcerzCPU *cpu, const uint64_t a[6]);
 static int android_bsdthread_register(OcerzCPU *cpu, const uint64_t a[6]);
 static int android_bsdthread_terminate(OcerzVM *vm, OcerzCPU *cpu, const uint64_t a[6]);
@@ -119,6 +121,15 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
         cpu->gpr[OCERZ_RAX] = (uint64_t)(int64_t)-1;
         sysret_flags(cpu, OCERZ_AF);
         return OCERZ_STEP_OK;
+    }
+
+    if (class == 3) {          /* the ABI bridge: call a native arm64 function */
+        int rc = ocerz_android_bridge_call(num, cpu);
+        if (rc == OCERZ_EUNSUP) {
+            ret_err(cpu, ENOSYS);
+            return OCERZ_STEP_OK;
+        }
+        return rc;
     }
 
     ret_err(cpu, ENOSYS);
