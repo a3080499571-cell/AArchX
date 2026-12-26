@@ -114,8 +114,11 @@
 #include "ocerz/mem.h"
 #include "ocerz/mode.h"
 
+#include "ocerz/android_compat.h"
 #include <sys/mman.h>
+#if defined(__APPLE__)
 #include <sys/sysctl.h>
+#endif
 #include <sys/time.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -124,8 +127,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <pthread.h>
+#if defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#endif
 
 #define OCERZ_GUEST_PAGE OCERZ_GUEST_PAGE_SIZE
 #define OCERZ_HOST_PAGE  OCERZ_HOST_PAGE_SIZE
@@ -1651,6 +1656,9 @@ static uint64_t reserve_host_fixed(uint64_t base, uint64_t size)
 
 void ocerz_low_fill_host_holes(void)
 {
+#if !defined(__APPLE__)
+    return;  /* macOS-only: reserve free host address space below OCERZ_LOW_LIMIT */
+#endif
     static int off = -1;
     if (off < 0)
         off = getenv("OCERZ_NO_LOW_HOLE_FILL") ? 1 : 0;
