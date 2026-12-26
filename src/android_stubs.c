@@ -85,3 +85,20 @@ uint64_t m32_leaf_tramp(const void *leaf, uint64_t a0, uint64_t a1, uint64_t a2,
 { (void)leaf; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; return 0; }
 int m32_raw_syscall(struct OcerzVM *vm, OcerzCPU *cpu, int sysenter) { (void)vm; (void)cpu; (void)sysenter; return 0; }
 uint32_t m32_trap_slot(uint64_t trap) { (void)trap; return 0; }
+
+/* ---- Objective-C blocks (blocks.c needs Block.h; not on Android) -------- */
+WEAK int ocerz_block_to_native(uint64_t gblock, const char *declared, uint64_t *out, uint64_t *owned)
+{ (void)gblock; (void)declared; (void)out; (void)owned; return 0; }
+WEAK int ocerz_block_to_guest(uint64_t nblock, const char *declared, uint64_t *out, uint64_t *owned)
+{ (void)nblock; (void)declared; (void)out; (void)owned; return 0; }
+WEAK int ocerz_block_result_to_guest(uint64_t nblock, const char *declared, int borrowed, uint64_t *out)
+{ (void)nblock; (void)declared; (void)borrowed; (void)out; return 0; }
+WEAK int ocerz_block_result_to_native(uint64_t gblock, const char *declared, uint64_t *out)
+{ (void)gblock; (void)declared; (void)out; return 0; }
+WEAK void ocerz_block_release(uint64_t block) { (void)block; }
+
+/* ---- the bridge frame (bridge.c is macOS-only) -------------------------- */
+WEAK void ocerz_bridge_guest_enter(void *saved) { (void)saved; }
+WEAK void ocerz_bridge_guest_leave(const void *saved) { (void)saved; }
+WEAK uint64_t ocerz_bridge_native_thunk(const void *fn, const char *name, const char *notation)
+{ (void)fn; (void)name; (void)notation; return 0; }
