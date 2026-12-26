@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 jobs:
-  compile:
+  android-build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,16 +28,17 @@ jobs:
           cc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
           "$cc" -target aarch64-linux-android24 -O2 -o out/smoke_android tests/android/smoke_android.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/smoke_exec tests/android/smoke_exec.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/run_hello tests/android/run_hello.c -ldl
 
       - name: Inspect the shared library
         run: |
           SO=out/libocerz.so
-          ls -l "$SO" out/smoke_android
+          ls -l "$SO"
           readelf -h "$SO" | grep -E "Class|Machine|Type"
-          echo "--- undefined ocerz symbols (must be 0) ---"
-          nm -D --undefined-only "$SO" 2>/dev/null | grep -c ocerz_ || true
+          echo "--- undefined ocerz/m32 symbols (must be 0) ---"
+          nm -D --undefined-only "$SO" 2>/dev/null | grep -cE " (ocerz_|m32_)" || true
           echo "--- exported entry points ---"
-          nm -D --defined-only "$SO" 2>/dev/null | grep -E "ocerz_jit_create|ocerz_jit_step|ocerz_load_image|ocerz_vm_init|ocerz_cpu_reset" | head
+          nm -D --defined-only "$SO" 2>/dev/null | grep -E "ocerz_jit_create|ocerz_jit_step|ocerz_load_image|ocerz_vm_init|ocerz_android_run|ocerz_android_entry|ocerz_cpu_reset" | head
 
       - name: Upload Android artifacts
         uses: actions/upload-artifact@v4
@@ -47,4 +48,34 @@ jobs:
             out/libocerz.so
             out/smoke_android
             out/smoke_exec
+            out/run_hello
             tests/android/data/x86_add3
+            tests/android/data/x86_hello
+
+  linux-arm-run:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang
+        run: |
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update || true
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends clang || true
+          clang --version | head -1
+
+      - name: Build and run the x86_64 smoke tests on ARM64 Linux
+        run: |
+          set -e
+          OUT="$PWD/linux-out"
+          mkdir -p "$OUT/obj"
+          FLAGS="-target aarch64-linux-gnu -march=armv8.1-a -fPIC -O2 -Iinclude"
+          for f in decode a64emit flags flags_live interp interp_sse interp_ext x87 jit mem cpu loader tcache vm globals stack android_stubs android_syscall android_run; do
+            clang $FLAGS -c "src/$f.c" -o "$OUT/obj/$f.o"
+          done
+          python3 tools/leaf2elf.py src/leaf.s "$OUT/leaf_elf.s"
+          clang $FLAGS -c "$OUT/leaf_elf.s" -o "$OUT/obj/leaf.o"
+          clang -target aarch64-linux-gnu -march=armv8.1-a -shared -fPIC -o "$OUT/libocerz.so" "$OUT/obj"/*.o -lm
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/run_hello" tests/android/run_hello.c -ldl
+          "$OUT/run_hello" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_hello" | tee out.txt
+          grep -q "hello from x86_64 on Android" out.txt
+          echo "SMOKE OK"
