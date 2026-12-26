@@ -80,11 +80,13 @@ jobs:
           OUT="$PWD/linux-out"
           mkdir -p "$OUT/obj"
           FLAGS="-target aarch64-linux-gnu -march=armv8.1-a -fPIC -O2 -Iinclude"
-          for f in decode a64emit flags flags_live interp interp_sse interp_ext x87 jit mem cpu loader tcache vm globals stack android_stubs android_syscall android_run; do
+          for f in decode a64emit flags flags_live interp interp_sse interp_ext x87 jit mem cpu loader tcache vm globals stack abi android_stubs android_syscall android_run android_bridge; do
             clang $FLAGS -c "src/$f.c" -o "$OUT/obj/$f.o"
           done
-          python3 tools/leaf2elf.py src/leaf.s "$OUT/leaf_elf.s"
+          python3 tools/macho2elf.py src/leaf.s "$OUT/leaf_elf.s"
           clang $FLAGS -c "$OUT/leaf_elf.s" -o "$OUT/obj/leaf.o"
+          python3 tools/macho2elf.py src/abicall.s "$OUT/abicall_elf.s"
+          clang $FLAGS -c "$OUT/abicall_elf.s" -o "$OUT/obj/abicall.o"
           clang -target aarch64-linux-gnu -march=armv8.1-a -shared -fPIC -o "$OUT/libocerz.so" "$OUT/obj"/*.o -lm
           clang -target aarch64-linux-gnu -O2 -o "$OUT/run_hello" tests/android/run_hello.c -ldl
           "$OUT/run_hello" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_hello" | tee out.txt
