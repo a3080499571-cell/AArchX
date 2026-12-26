@@ -99,7 +99,7 @@ jobs:
           grep -q "before=5 after=5" "mt-relaxed.txt"
           echo "TSO MT OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/run_thr" tests/android/run_thr.c -ldl
-          "$OUT/run_thr" | tee thr.txt
+          "$OUT/run_thr" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_thr" | tee thr.txt
           grep -q "^T1$" thr.txt
           grep -q "^T2$" thr.txt
           echo "THREAD OK"
