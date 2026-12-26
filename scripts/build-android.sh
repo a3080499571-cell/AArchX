@@ -19,14 +19,16 @@ mkdir -p "$OUT/obj"
 
 FLAGS="-target aarch64-linux-android24 -march=armv8.1-a -fPIC -O2 -Iinclude"
 
-SRCS="decode a64emit flags flags_live interp interp_sse interp_ext x87 jit mem cpu loader tcache vm globals stack android_stubs android_syscall android_run"
+SRCS="decode a64emit flags flags_live interp interp_sse interp_ext x87 jit mem cpu loader tcache vm globals stack abi android_stubs android_syscall android_run android_bridge"
 for f in $SRCS; do
     "$CC" $FLAGS -c "src/$f.c" -o "$OUT/obj/$f.o"
 done
 
 # leaf.s is Mach-O assembler syntax; convert it to ELF first.
-python3 tools/leaf2elf.py src/leaf.s "$OUT/leaf_elf.s"
+python3 tools/macho2elf.py src/leaf.s "$OUT/leaf_elf.s"
 "$CC" $FLAGS -c "$OUT/leaf_elf.s" -o "$OUT/obj/leaf.o"
+python3 tools/macho2elf.py src/abicall.s "$OUT/abicall_elf.s"
+"$CC" $FLAGS -c "$OUT/abicall_elf.s" -o "$OUT/obj/abicall.o"
 
 "$CC" -shared -o "$OUT/libocerz.so" "$OUT/obj"/*.o -Wl,--allow-shlib-undefined -lm
 
