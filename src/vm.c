@@ -1420,7 +1420,23 @@ static __thread int t_guest_loops;
 /* XNU's sigreturn with this infostyle only clears the thread's on-signal-stack flag (bsd/dev/arm/unix_signal.c in
  * Apple's open-source XNU); libc's siglongjmp does the same when it leaves a handler. */
 #define OCERZ_UC_RESET_ALT_STACK 0x80000000
+#if defined(__APPLE__)
 extern int __sigreturn(void *uctx, int infostyle, uintptr_t token);
+#else
+/* Linux has no __sigreturn; clearing the thread's "on signal stack" flag is a
+   sigaltstack() call: reading it back and writing it again without SS_FLAG_*
+   makes the kernel recompute SS_ONSTACK from the current SP. */
+static inline int ocerz_reset_alt_stack(void)
+{
+    stack_t ss;
+    if (sigaltstack(NULL, &ss) != 0)
+        return -1;
+    if (ss.ss_flags & SS_ONSTACK)
+        return 0;   /* still on the signal stack: nothing to clear */
+    ss.ss_flags &= ~(SS_ONSTACK | SS_DISABLE);
+    return sigaltstack(&ss, NULL);
+}
+#endif
 
 /* A callback's recovery point is taken without the signal mask (sigsetjmp(jb, 0)), which spares the sigprocmask and
  * sigaltstack calls a mask-saving sigsetjmp makes on every callback.  A jump back to it comes from crash_handler, which
@@ -1434,8 +1450,13 @@ static void callback_recovered(const void *frame)
     pthread_sigmask(SIG_SETMASK, &empty, NULL);
     stack_t ss;
     if (sigaltstack(NULL, &ss) == 0 && (ss.ss_flags & SS_ONSTACK) &&
-        ((uintptr_t)frame < (uintptr_t)ss.ss_sp || (uintptr_t)frame >= (uintptr_t)ss.ss_sp + ss.ss_size))
+        ((uintptr_t)frame < (uintptr_t)ss.ss_sp || (uintptr_t)frame >= (uintptr_t)ss.ss_sp + ss.ss_size)) {
+#if defined(__APPLE__)
         __sigreturn(NULL, (int)OCERZ_UC_RESET_ALT_STACK, 0);
+#else
+        ocerz_reset_alt_stack();
+#endif
+    }
 }
 
 void ocerz_vm_jit_escape(int r)
