@@ -33,6 +33,7 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_tso_mt tests/android/test_tso_mt.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/run_thr tests/android/run_thr.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_bridge tests/android/test_bridge.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_imports tests/android/test_imports.c -ldl
 
       - name: Inspect the shared library
         run: |
@@ -57,11 +58,13 @@ jobs:
             out/test_tso_mt
             out/run_thr
             out/test_bridge
+            out/test_imports
             tests/android/data/x86_add3
             tests/android/data/x86_hello
             tests/android/data/x86_thr
             tests/android/data/x86_bridge
             tests/android/data/x86_bridge2
+            tests/android/data/x86_imp
 
   linux-arm-run:
     runs-on: ubuntu-24.04-arm
@@ -80,7 +83,7 @@ jobs:
           OUT="$PWD/linux-out"
           mkdir -p "$OUT/obj"
           FLAGS="-target aarch64-linux-gnu -march=armv8.1-a -fPIC -O2 -Iinclude"
-          for f in decode a64emit flags flags_live interp interp_sse interp_ext x87 jit mem cpu loader tcache vm globals stack abi android_stubs android_syscall android_run android_bridge; do
+          for f in decode a64emit flags flags_live interp interp_sse interp_ext x87 jit mem cpu loader tcache vm globals stack abi android_stubs android_syscall android_run android_bridge android_imports; do
             clang $FLAGS -c "src/$f.c" -o "$OUT/obj/$f.o"
           done
           python3 tools/macho2elf.py src/leaf.s "$OUT/leaf_elf.s"
@@ -113,3 +116,7 @@ jobs:
           "$OUT/test_bridge" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_bridge2" | tee bridge.txt
           grep -q "exit code 0" bridge.txt
           echo "BRIDGE OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_imports" tests/android/test_imports.c -ldl
+          "$OUT/test_imports" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_imp" | tee imports.txt
+          grep -q "exit code 5" imports.txt
+          echo "IMPORTS OK"
