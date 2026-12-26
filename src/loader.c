@@ -8,9 +8,15 @@
 #include "ocerz/loader.h"
 #include "ocerz/mem.h"
 
+#if defined(__APPLE__)
 #include <mach-o/loader.h>
+#else
+#include "ocerz/android_compat.h"
+#endif
+#if defined(__APPLE__)
 #include <mach-o/fat.h>
 #include <mach/machine.h>
+#endif
 
 #include <fcntl.h>
 #include <unistd.h>
