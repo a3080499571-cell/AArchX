@@ -39,6 +39,7 @@
 struct android_bridge_entry {
     const void *fn;
     char *notation;
+    char *name;          /* the symbol name a guest import binds to, or NULL */
     OcerzAbiSig sig;
     int have_sig;
 };
@@ -50,7 +51,15 @@ static int g_entries_n;
    i(i) for int f(int), p(pp) for memcpy, d(d) for sin, ...).  Returns the
    syscall number for it, or -1 when the table is full or the notation is
    malformed. */
+int ocerz_android_bridge_register_named(const char *name, const void *fn, const char *notation);
+
 int ocerz_android_bridge_register(const void *fn, const char *notation)
+{
+    return ocerz_android_bridge_register_named(NULL, fn, notation);
+}
+
+/* Same, under the name a Mach-O import of the guest uses: `_write` for write. */
+int ocerz_android_bridge_register_named(const char *name, const void *fn, const char *notation)
 {
     if (!fn || !notation || g_entries_n >= ANDROID_BRIDGE_MAX)
         return -1;
@@ -59,8 +68,20 @@ int ocerz_android_bridge_register(const void *fn, const char *notation)
         return -1;
     e->fn = fn;
     e->notation = strdup(notation);
+    e->name = name ? strdup(name) : NULL;
     e->have_sig = 1;
     return g_entries_n++;
+}
+
+/* The entry number registered under `name`, or -1. */
+int ocerz_android_bridge_lookup(const char *name)
+{
+    if (!name)
+        return -1;
+    for (int i = 0; i < g_entries_n; i++)
+        if (g_entries[i].name && strcmp(g_entries[i].name, name) == 0)
+            return i;
+    return -1;
 }
 
 int ocerz_android_bridge_count(void)
