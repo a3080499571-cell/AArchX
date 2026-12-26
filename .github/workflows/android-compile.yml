@@ -22,11 +22,12 @@ jobs:
       - name: Build libocerz.so for Android (bionic)
         run: bash scripts/build-android.sh "${{ steps.ndk.outputs.ndk-path }}" "$PWD/out"
 
-      - name: Build dlopen smoke test (bionic)
+      - name: Build Android smoke tests (bionic)
         run: |
           ndk="${{ steps.ndk.outputs.ndk-path }}"
           cc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
           "$cc" -target aarch64-linux-android24 -O2 -o out/smoke_android tests/android/smoke_android.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/smoke_exec tests/android/smoke_exec.c -ldl
 
       - name: Inspect the shared library
         run: |
@@ -45,3 +46,5 @@ jobs:
           path: |
             out/libocerz.so
             out/smoke_android
+            out/smoke_exec
+            tests/android/data/x86_add3
