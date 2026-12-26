@@ -37,7 +37,11 @@ extern __thread int ocerz_critical_depth;
    bridge.  Before ocerz_diag_init, and in a test that never calls it, this is
    the process's stderr. */
 extern FILE *ocerz_stderr;
+#if defined(__APPLE__)
 static inline FILE *ocerz_stderr_stream(void) { return ocerz_stderr ? ocerz_stderr : __stderrp; }
+#else
+static inline FILE *ocerz_stderr_stream(void) { return ocerz_stderr ? ocerz_stderr : stderr; }
+#endif
 #undef stderr
 #define stderr ocerz_stderr_stream()
 
