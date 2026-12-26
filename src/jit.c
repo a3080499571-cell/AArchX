@@ -863,22 +863,27 @@
 #include "ocerz/x87.h"
 #include "ocerz/m32.h"
 
+#include "ocerz/android_compat.h"
 #include <sys/mman.h>
-#include <sys/sysctl.h>
 #include <sys/time.h>
-#include <mach/mach_time.h>
-#include <mach/thread_act.h>
-#include <mach/mach_init.h>
-#include <mach/mach_vm.h>
 #include <pthread.h>
 #include <sched.h>
 #include <time.h>
 #include <unistd.h>
 #include <setjmp.h>
-#include <libkern/OSCacheControl.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <assert.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#include <mach/mach_time.h>
+#include <mach/thread_act.h>
+#include <mach/mach_init.h>
+#include <mach/mach_vm.h>
+#include <libkern/OSCacheControl.h>
+#else
+#include <sys/random.h>
+#endif
 
 #define JIT_CODE_BYTES_DEFAULT (1024ull << 20)
 
