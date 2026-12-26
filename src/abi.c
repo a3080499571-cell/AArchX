@@ -272,7 +272,11 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <unistd.h>
+#if defined(__APPLE__)
 #include <mach/mach_time.h>
+#else
+#include "ocerz/android_compat.h"
+#endif
 #include <math.h>
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
