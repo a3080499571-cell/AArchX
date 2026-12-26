@@ -447,5 +447,12 @@ static inline kern_return_t mach_port_deallocate(mach_port_t task, mach_port_t n
 #define SIGEMT 7
 #endif
 
+/* ---- backtrace / backtrace_symbols_fd: bionic has no execinfo.h -------- */
+#if defined(__BIONIC__)
+static inline int backtrace(void **buf, int size) { (void)buf; (void)size; return 0; }
+static inline void backtrace_symbols_fd(void *const *buf, int size, int fd)
+{ (void)buf; (void)size; (void)fd; }
+#endif
+
 #endif /* !__APPLE__ */
 #endif /* OCERZ_ANDROID_COMPAT_H */
