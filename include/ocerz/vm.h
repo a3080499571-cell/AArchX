@@ -56,7 +56,17 @@ typedef struct OcerzVM {
     uint64_t insn_count;
     uint64_t stack_lo;
     uint64_t stack_hi;
+    /* Memory-ordering policy, set before the first translated block: 0 =
+       adaptive (plain until a second thread appears, the historical default),
+       1 = relaxed (plain for the whole run), 2 = ordered (x86 TSO from the
+       start).  See ocerz_jit_set_tso_mode(). */
+    int tso_mode;
 } OcerzVM;
+
+/* ocerz_vm.tso_mode values. */
+#define OCERZ_TSO_ADAPTIVE 0
+#define OCERZ_TSO_RELAXED  1
+#define OCERZ_TSO_ORDERED  2
 
 /* The name of one of ocerz's own threads, set by the thread itself (the tcache installer); a fault on it is
    ocerz's, and ends the process with a report instead of being handed to a guest or ending the thread. */
