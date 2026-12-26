@@ -470,5 +470,22 @@ static inline int pthread_setcancelstate(int state, int *oldstate)
 static inline const void *_dyld_get_shared_cache_range(size_t *length)
 { if (length) *length = 0; return 0; }
 
+/* ---- sections and the symbol table (for binding imports) --------------- */
+struct section_64 { char sectname[16], segname[16]; uint64_t addr, size; uint32_t offset, align, reloff, nreloc, flags;
+                     uint32_t r1, r2, r3; };
+struct symtab_command { uint32_t cmd, cmdsize, symoff, nsyms, stroff, strsize; };
+struct dysymtab_command { uint32_t cmd, cmdsize, ilocalsym, nlocalsym, iextdefsym, nextdefsym, iundefsym, nundefsym;
+                          uint32_t tocoff, ntoc, modtaboff, nmodtab, extrefsymoff, nextrefsyms, indirectsymoff,
+                          nindirectsyms, extreloff, nextrel, locreloff, nlocrel; };
+struct nlist_64 { uint32_t n_strx; uint8_t n_type, n_sect, n_desc; uint64_t n_value; };
+struct dyld_info_command { uint32_t cmd, cmdsize, rebase_off, rebase_size, bind_off, bind_size,
+                           weak_bind_off, weak_bind_size, lazy_bind_off, lazy_bind_size,
+                           export_off, export_size; };
+#define LC_LOAD_DYLIB_ 0x0cu
+#define S_SYMBOL_STUBS 0x8u
+#define S_LAZY_SYMBOL_POINTERS 0x7u
+#define S_NON_LAZY_SYMBOL_POINTERS 0x6u
+#define N_TYPE_MASK 0x0eu
+
 #endif /* !__APPLE__ */
 #endif /* OCERZ_ANDROID_COMPAT_H */
