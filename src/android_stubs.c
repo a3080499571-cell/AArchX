@@ -49,7 +49,7 @@ WEAK const struct OcerzBridgeFrame *ocerz_bridge_in_flight(void) { return 0; }
 WEAK const int *ocerz_bridge_depth_ptr(void) { return 0; }
 
 /* ---- syscall layer ------------------------------------------------------- */
-WEAK int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu) { (void)vm; (void)cpu; return 0; }
+/* ocerz_handle_syscall is implemented in src/android_syscall.c */
 WEAK int ocerz_signal_deliver(OcerzCPU *cpu, int sig, uint64_t fault_addr, int si_code, uint32_t err)
 { (void)cpu; (void)sig; (void)fault_addr; (void)si_code; (void)err; return 0; }
 WEAK int ocerz_signal_before_syscall(OcerzCPU *cpu, uint64_t insn_rip) { (void)cpu; (void)insn_rip; return 0; }
