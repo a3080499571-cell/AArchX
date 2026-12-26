@@ -1,0 +1,93 @@
+/*
+ * Calling a native (arm64) function from translated (x86_64) guest code, and
+ * getting the result back in the guest's registers.
+ *
+ * The guest asks for it with a syscall whose class is 3 (Darwin's own classes
+ * are 1 for Mach traps, 2 for BSD calls, 0 for the indirect call).  The syscall
+ * number selects which entry of the table this file keeps; the arguments are
+ * read from the guest's System V registers by the ABI engine in src/abi.c
+ * (which has the signature of each entry) and are moved into the arm64
+ * registers, the native function is called, and the result is written back
+ * into the guest's rax / xmm0 the way a Darwin libSystem call would leave it.
+ *
+ * Why a syscall: the JIT's translated blocks already end in a syscall when the
+ * guest executes one, so this works for code the JIT ran as well as for the
+ * interpreter, and needs no code at the target side.
+ *
+ * The caller sets:
+ *   rax = (3 << 24) | table index
+ *   other syscall argument registers = the call's own arguments
+ * The result: rax (and, for a floating-point result, xmm0) as the signature
+ * of the table entry says; the arithmetic flags come back as the kernel's.
+ *
+ * The Android side has no ObjC, no frameworks, nothing to call yet: the table
+ * starts empty.  Linux builds can put C functions in it with
+ * ocerz_android_bridge_register, which is how the tests exercise the whole
+ * path without any of Machlator's platform layer.
+ */
+#include "ocerz/types.h"
+#include "ocerz/vm.h"
+#include "ocerz/cpu.h"
+#include "ocerz/interp.h"
+#include "ocerz/abi.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#define ANDROID_BRIDGE_MAX 64
+
+struct android_bridge_entry {
+    const void *fn;
+    char *notation;
+    OcerzAbiSig sig;
+    int have_sig;
+};
+
+static struct android_bridge_entry g_entries[ANDROID_BRIDGE_MAX];
+static int g_entries_n;
+
+/* Register a native function under `notation` (abi.c's signature language:
+   i(i) for int f(int), p(pp) for memcpy, d(d) for sin, ...).  Returns the
+   syscall number for it, or -1 when the table is full or the notation is
+   malformed. */
+int ocerz_android_bridge_register(const void *fn, const char *notation)
+{
+    if (!fn || !notation || g_entries_n >= ANDROID_BRIDGE_MAX)
+        return -1;
+    struct android_bridge_entry *e = &g_entries[g_entries_n];
+    if (ocerz_abi_parse(notation, &e->sig) != 0)
+        return -1;
+    e->fn = fn;
+    e->notation = strdup(notation);
+    e->have_sig = 1;
+    return g_entries_n++;
+}
+
+int ocerz_android_bridge_count(void)
+{
+    return g_entries_n;
+}
+
+/* Forward declared: the ABI engine in src/abi.c does the register walk. */
+int ocerz_abi_perform(const OcerzAbiSig *sig, const void *fn, OcerzCPU *cpu);
+
+int ocerz_android_bridge_call(int number, OcerzCPU *cpu)
+{
+    if (number < 0 || number >= g_entries_n)
+        return OCERZ_EUNSUP;
+    struct android_bridge_entry *e = &g_entries[number];
+    if (!e->have_sig || !e->fn)
+        return OCERZ_EUNSUP;
+
+    /* ocerz_abi_perform is the bridge of a `call` instruction: when it returns
+       it pops a return address off the guest stack into cpu->rip (that is how
+       a bridged call comes back).  We are entered from a syscall, where the
+       guest's rip is already the instruction after the syscall and the stack
+       still belongs to the caller.  Save both and put them back. */
+    uint64_t saved_rip = cpu->rip;
+    uint64_t saved_rsp = cpu->gpr[OCERZ_RSP];
+    int rc = ocerz_abi_perform(&e->sig, e->fn, cpu);
+    cpu->rip = saved_rip;
+    cpu->gpr[OCERZ_RSP] = saved_rsp;
+    return rc;
+}
