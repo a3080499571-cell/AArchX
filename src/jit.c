@@ -841,7 +841,9 @@
  * deliberately produce wrong state and must never be enabled outside a
  * benchmark.
  */
+#if !defined(__BIONIC__)
 #include <execinfo.h>
+#endif
 #include <dlfcn.h>
 #include "ocerz/fex.h"
 #include "ocerz/jit.h"
