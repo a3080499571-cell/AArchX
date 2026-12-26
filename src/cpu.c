@@ -81,14 +81,19 @@
 
 #include "ocerz/mode.h"
 
+#include "ocerz/android_compat.h"
 #include <arm_acle.h>
 #include <dlfcn.h>
+#if defined(__APPLE__)
 #include <mach/mach.h>
+#endif
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
 #include <sys/sysctl.h>
+#endif
 
 #define CPU_FPCR_AH 0x2ull
 
