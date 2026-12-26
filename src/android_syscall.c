@@ -20,11 +20,14 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+
+#include "ocerz/jit.h"
 
 #define SYSRET_FLAGS_OK   (OCERZ_PF | OCERZ_AF)
 #define SYSRET_FLAGS_ERR  (OCERZ_CF | OCERZ_ZF | OCERZ_PF)
@@ -56,6 +59,10 @@ static void *guest_ptr(uint64_t gaddr)
 {
     return ocerz_g2h(gaddr);
 }
+
+static int android_bsdthread_create(OcerzVM *vm, OcerzCPU *cpu, const uint64_t a[6]);
+static int android_bsdthread_register(OcerzCPU *cpu, const uint64_t a[6]);
+static int android_bsdthread_terminate(OcerzVM *vm, OcerzCPU *cpu, const uint64_t a[6]);
 
 int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
 {
@@ -95,6 +102,12 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             ret_ok(cpu, (uint64_t)r);
             break;
         }
+        case 360:              /* bsdthread_create(func, funarg, stack, pth, flags) */
+            return android_bsdthread_create(vm, cpu, a);
+        case 366:              /* bsdthread_register(pthread_start, ...) */
+            return android_bsdthread_register(cpu, a);
+        case 361:              /* bsdthread_terminate */
+            return android_bsdthread_terminate(vm, cpu, a);
         default:
             ret_err(cpu, ENOSYS);
             break;
@@ -109,5 +122,125 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
     }
 
     ret_err(cpu, ENOSYS);
+    return OCERZ_STEP_OK;
+}
+
+/* ---- threads -------------------------------------------------------------- *
+ * Darwin's threads start through bsdthread_create(360) after the program has
+ * called bsdthread_register(366) with the address of its pthread start
+ * routine.  A freestanding x86 program that makes raw syscalls does not call
+ * either: it can use the same two calls, or clone(2) - which Android has but
+ * the guest's Darwin ABI does not.  So the two Darwin calls are what we
+ * implement, and a program that follows the Darwin convention gets threads.
+ *
+ * The new host thread runs ocerz_vm_run_cpu with a fresh guest CPU: its rip is
+ * the pthread start routine the program registered, and the Darwin argument
+ * registers are laid out the way libSystem's _pthread_start expects:
+ *   rdi = the pthread_t block, rsi = 0, rdx = func, rcx = funarg,
+ *   r8  = stack, r9 = flags.
+ * That is what src/syscall.c does on macOS (sys_bsdthread_create); this is the
+ * same thing without the workqueue side.
+ */
+
+static uint64_t g_android_pthread_start;
+static int g_android_thread_seq;
+
+struct android_worker {
+    OcerzVM *vm;
+    OcerzCPU cpu;
+};
+
+static void *android_worker_entry(void *p)
+{
+    struct android_worker *w = (struct android_worker *)p;
+    ocerz_jit_thread_appears(w->vm);
+    ocerz_vm_run_cpu(w->vm, &w->cpu);
+    free(w);
+    return NULL;
+}
+
+static void android_fresh_thread_state(OcerzCPU *c)
+{
+    c->suspend_count = 0;
+    c->susp_parked = 0;
+    c->susp_host = 0;
+    c->susp_have_gpr = 0;
+    c->block_since_ns = 0;
+    c->block_started_ns = 0;
+    c->block_nokick = 0;
+    c->unix_gs_base = 0;
+}
+
+static int android_bsdthread_register(OcerzCPU *cpu, const uint64_t a[6])
+{
+    __atomic_store_n(&g_android_pthread_start, a[0], __ATOMIC_RELEASE);
+    /* the feature word libSystem expects; no workqueue here */
+    ret_ok(cpu, 0x4000005full);
+    return OCERZ_STEP_OK;
+}
+
+static int android_bsdthread_create(OcerzVM *vm, OcerzCPU *cpu, const uint64_t a[6])
+{
+    uint64_t func = a[0], funarg = a[1], stack = a[2], pth = a[3], flags = a[4];
+    uint64_t start = __atomic_load_n(&g_android_pthread_start, __ATOMIC_ACQUIRE);
+    if (!start) {
+        ret_err(cpu, ENOSYS);   /* program never called bsdthread_register */
+        return OCERZ_STEP_OK;
+    }
+    struct android_worker *w = (struct android_worker *)calloc(1, sizeof *w);
+    if (!w) {
+        ret_err(cpu, ENOMEM);
+        return OCERZ_STEP_OK;
+    }
+    w->vm = vm;
+    w->cpu = *cpu;
+    android_fresh_thread_state(&w->cpu);
+    w->cpu.ras_top = 0;
+    memset(w->cpu.ras, 0, sizeof w->cpu.ras);
+    w->cpu.terminated = 0;
+    w->cpu.cpu_number = 1 + (__atomic_fetch_add((int *)&g_android_thread_seq, 1, __ATOMIC_SEQ_CST) & 0xff);
+    w->cpu.rip = start;
+    w->cpu.gpr[OCERZ_RSP] = stack;
+    w->cpu.gpr[OCERZ_RDI] = pth;
+    w->cpu.gpr[OCERZ_RSI] = 0;
+    w->cpu.gpr[OCERZ_RDX] = func;
+    w->cpu.gpr[OCERZ_RCX] = funarg;
+    w->cpu.gpr[OCERZ_R8] = stack;
+    w->cpu.gpr[OCERZ_R9] = flags | 0x10000000ull;
+    w->cpu.gs_base = pth + 0xe0;
+    w->cpu.sig_altstack_sp = 0;
+    w->cpu.sig_altstack_size = 0;
+    w->cpu.sig_pending = 0;
+    w->cpu.sig_stop_n = 0;
+    w->cpu.sig_on_stack = 0;
+    w->cpu.sig_last_fault = 0;
+    w->cpu.sig_repeat = 0;
+    ocerz_st(pth + 0xe0, 8, pth);   /* the thread's self pointer in its TSD */
+
+    ocerz_jit_thread_appears(vm);   /* a second guest thread: adaptive goes ordered */
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 16ull * 1024 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    int rc = pthread_create(&th, &attr, android_worker_entry, w);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        free(w);
+        ret_err(cpu, ENOMEM);
+        return OCERZ_STEP_OK;
+    }
+    ret_ok(cpu, pth);
+    return OCERZ_STEP_OK;
+}
+
+static int android_bsdthread_terminate(OcerzVM *vm, OcerzCPU *cpu, const uint64_t a[6])
+{
+    (void)vm; (void)a;
+    /* Only this thread ends: the run loop leaves when cpu->terminated is set,
+       and the host thread returns from ocerz_vm_run_cpu.  (OCERZ_STEP_EXIT
+       would end the whole VM, which is what a process exit does.) */
+    cpu->terminated = 1;
     return OCERZ_STEP_OK;
 }
