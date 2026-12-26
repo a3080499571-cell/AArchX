@@ -32,6 +32,7 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_tso tests/android/test_tso.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_tso_mt tests/android/test_tso_mt.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/run_thr tests/android/run_thr.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_bridge tests/android/test_bridge.c -ldl
 
       - name: Inspect the shared library
         run: |
@@ -55,9 +56,12 @@ jobs:
             out/test_tso
             out/test_tso_mt
             out/run_thr
+            out/test_bridge
             tests/android/data/x86_add3
             tests/android/data/x86_hello
             tests/android/data/x86_thr
+            tests/android/data/x86_bridge
+            tests/android/data/x86_bridge2
 
   linux-arm-run:
     runs-on: ubuntu-24.04-arm
@@ -103,3 +107,7 @@ jobs:
           grep -q "^T1$" thr.txt
           grep -q "^T2$" thr.txt
           echo "THREAD OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_bridge" tests/android/test_bridge.c -ldl
+          "$OUT/test_bridge" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_bridge2" | tee bridge.txt
+          grep -q "exit code 0" bridge.txt
+          echo "BRIDGE OK"
