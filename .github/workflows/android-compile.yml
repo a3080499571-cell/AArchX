@@ -29,6 +29,7 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/smoke_android tests/android/smoke_android.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/smoke_exec tests/android/smoke_exec.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/run_hello tests/android/run_hello.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_tso tests/android/test_tso.c -ldl
 
       - name: Inspect the shared library
         run: |
@@ -49,6 +50,7 @@ jobs:
             out/smoke_android
             out/smoke_exec
             out/run_hello
+            out/test_tso
             tests/android/data/x86_add3
             tests/android/data/x86_hello
 
