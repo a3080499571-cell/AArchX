@@ -116,6 +116,7 @@ static inline int ocerz_compat_setname(const char *name)
 /* ---- dladdr / Dl_info --------------------------------------------------- */
 /* glibc declares these only with _GNU_SOURCE; declare them here directly so
    the include order in the .c files does not matter. */
+#if !defined(__BIONIC__)
 typedef struct Dl_info {
     const char *dli_fname;
     void *dli_fbase;
@@ -123,6 +124,7 @@ typedef struct Dl_info {
     void *dli_saddr;
 } Dl_info;
 extern int dladdr(const void *addr, Dl_info *info);
+#endif
 
 /* ---- Mach thread state (only used to inspect other threads) ------------- */
 typedef int thread_state_t;
@@ -388,7 +390,7 @@ static inline int mach_port_names(mach_port_t task, mach_port_name_array_t *name
  */
 #include <ucontext.h>
 
-#ifdef __USE_MISC
+#if defined(__BIONIC__) || defined(__USE_MISC)
 #define OCERZ_UC(m) ((m)->regs)
 #else
 #define OCERZ_UC(m) ((m)->__regs)
