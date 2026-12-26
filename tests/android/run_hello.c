@@ -3,8 +3,8 @@
 #include <dlfcn.h>
 #include <stdlib.h>
 int main(int argc, char **argv) {
-    const char *so = argc > 1 ? argv[1] : "/tmp/libocerz_sys.so";
-    const char *img = argc > 2 ? argv[2] : "/tmp/x86_hello";
+    const char *so = argc > 1 ? argv[1] : "/data/local/tmp/libocerz.so";
+    const char *img = argc > 2 ? argv[2] : "/data/local/tmp/x86_hello";
     setenv("OCERZ_JIT_CODE_KB", "65536", 1);
     setenv("OCERZ_TCACHE", "off", 1);
     void *h = dlopen(so, RTLD_NOW | RTLD_LOCAL);
