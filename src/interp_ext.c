@@ -35,7 +35,11 @@
 #include <fenv.h>
 #include <math.h>
 #include <stdlib.h>
+#if defined(__APPLE__)
 #include <mach/mach_time.h>
+#else
+#include "ocerz/android_compat.h"
+#endif
 
 static uint64_t ext_rcx_read(const OcerzCPU *cpu, const X86Insn *insn)
 {
