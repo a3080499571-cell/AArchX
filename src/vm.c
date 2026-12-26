@@ -354,7 +354,9 @@
 #include "ocerz/m32.h"
 
 #include <dlfcn.h>
+#if !defined(__BIONIC__)
 #include <execinfo.h>
+#endif
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
