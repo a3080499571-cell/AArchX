@@ -364,16 +364,21 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <pthread.h>
+#if defined(__APPLE__)
 #include <pthread/qos.h>
+#endif
 #include <sched.h>
 #include <errno.h>
 #include <time.h>
+#include "ocerz/android_compat.h"
+#if defined(__APPLE__)
 #include <sys/sysctl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <malloc/malloc.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#endif
 
 #define OCERZ_CALL_SENTINEL 0x00000000deadca11ull
 #define ENV_SET(name) ({ static int set_ = -1; if (set_ < 0) set_ = getenv(name) != NULL; set_; })
@@ -1887,7 +1892,7 @@ static void async_sig_handler(int sig, siginfo_t *si, void *ctx)
                 ocerz_engine_async(ctx);
             else
                 ocerz_jit_signal_stop(c->vm, c,
-                                      (const void *)(uintptr_t)((ucontext_t *)ctx)->uc_mcontext->__ss.__pc);
+                                      (const void *)(uintptr_t)ocerz_uc_pc(OCERZ_MC((ucontext_t *)ctx)));
         }
     }
 }
@@ -1900,7 +1905,10 @@ void ocerz_vm_mirror_host_signal(int sig, int kind)
     case SIGPIPE: case SIGHUP: case SIGINT: case SIGTERM: case SIGALRM:
     case SIGCHLD: case SIGWINCH: case SIGURG: case SIGIO: case SIGVTALRM:
     case SIGPROF: case SIGXCPU: case SIGXFSZ: case SIGTSTP: case SIGTTIN:
-    case SIGTTOU: case SIGCONT: case SIGINFO:
+    case SIGTTOU: case SIGCONT:
+#if defined(SIGINFO) && SIGINFO != SIGIO && SIGINFO != SIGPWR
+    case SIGINFO:
+#endif
         break;
     case SIGUSR1:
         if (getenv("OCERZ_RIPDUMP"))
@@ -1961,6 +1969,7 @@ static void ripdump_handler(int sig, siginfo_t *si, void *ctx)
         static _Atomic int once;
         int exp = 0;
         if (__c11_atomic_compare_exchange_strong(&once, &exp, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+#if defined(__APPLE__)
             mach_port_name_array_t names = NULL; mach_port_type_array_t types = NULL;
             mach_msg_type_number_t nn = 0, nt = 0;
             if (mach_port_names(mach_task_self(), &names, &nn, &types, &nt) == KERN_SUCCESS) {
@@ -1993,6 +2002,7 @@ static void ripdump_handler(int sig, siginfo_t *si, void *ctx)
                 mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)names, nn * sizeof(*names));
                 mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)types, nt * sizeof(*types));
             }
+#endif
             for (int fd = 0; fd < 96; fd++) {
                 struct stat st;
                 int nread = 0;
@@ -2013,6 +2023,7 @@ static void ripdump_handler(int sig, siginfo_t *si, void *ctx)
             once = 0;
         }
     }
+#if defined(__APPLE__)
     if (g_cur_cpu->last_rcv_name) {
         char rb[400]; char *q = rb;
         q = str_into(q, "ocerz: RIPDUMP rcv-port=");
@@ -2028,6 +2039,7 @@ static void ripdump_handler(int sig, siginfo_t *si, void *ctx)
         q = str_into(q, "\n");
         write(2, rb, (size_t)(q - rb));
     }
+#endif
     p = str_into(p, "ocerz: RIPDUMP cpu#");
     p = hex_into(p, g_cur_cpu->cpu_number);
     p = str_into(p, " slot3=");
@@ -2378,7 +2390,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
     int align_fault = 0;
     if (sig == SIGSEGV || sig == SIGBUS) {
         const ucontext_t *luc = (const ucontext_t *)ctx;
-        uint64_t lesr = luc ? luc->uc_mcontext->__es.__esr : 0;
+        uint64_t lesr = luc ? ocerz_uc_esr(OCERZ_MC(luc)) : 0;
         align_fault = sig == SIGBUS && (lesr & 0x3f) == 0x21;
         if (!align_fault && ocerz_cache_lazy_fault((uintptr_t)si->si_addr))
             return;
@@ -2395,7 +2407,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
         p = str_into(p, "ocerz: internal error: fault on ocerz's ");
         p = str_into(p, ocerz_internal_thread);
         p = str_into(p, " thread at host pc ");
-        p = hex_into(p, ctx ? (uint64_t)((const ucontext_t *)ctx)->uc_mcontext->__ss.__pc : 0);
+        p = hex_into(p, ctx ? ocerz_uc_pc(OCERZ_MC((const ucontext_t *)ctx)) : 0);
         p = str_into(p, " addr ");
         p = hex_into(p, (uint64_t)(uintptr_t)si->si_addr);
         p = str_into(p, "\n");
@@ -2405,12 +2417,12 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
     }
     if ((sig == SIGSEGV || sig == SIGBUS) && ctx && ocerz_mode == OCERZ_MODE_NATIVE) {
         ucontext_t *suc = (ucontext_t *)ctx;
-        uint64_t spc = suc->uc_mcontext->__ss.__pc;
+        uint64_t spc = ocerz_uc_pc(OCERZ_MC(suc));
         if ((uint64_t)(uintptr_t)si->si_addr == spc &&
-            ocerz_objcbridge_swift_destroy_fault(spc, suc->uc_mcontext->__ss.__x[20])) {
-            suc->uc_mcontext->__ss.__x[0] = suc->uc_mcontext->__ss.__x[20];
-            suc->uc_mcontext->__ss.__x[1] = spc;
-            suc->uc_mcontext->__ss.__pc = (uint64_t)(uintptr_t)ocerz_objcbridge_swift_destroy;
+            ocerz_objcbridge_swift_destroy_fault(spc, ocerz_uc_xs(OCERZ_MC(suc))[20])) {
+            ocerz_uc_xs(OCERZ_MC(suc))[0] = ocerz_uc_xs(OCERZ_MC(suc))[20];
+            ocerz_uc_xs(OCERZ_MC(suc))[1] = spc;
+            ocerz_uc_set_pc(OCERZ_MC(suc), (uint64_t)(uintptr_t)ocerz_objcbridge_swift_destroy);
             return;
         }
     }
@@ -2441,13 +2453,13 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
 
     if ((sig == SIGSEGV || sig == SIGBUS) && depth == 0 && g_cur_cpu && g_sig_recover && ctx) {
         const ucontext_t *uc = (const ucontext_t *)ctx;
-        const uint32_t *hpc = (const uint32_t *)(uintptr_t)uc->uc_mcontext->__ss.__pc;
+        const uint32_t *hpc = (const uint32_t *)(uintptr_t)ocerz_uc_pc(OCERZ_MC(uc));
         struct OcerzVM *fvm = g_cur_cpu->vm;
         if (fvm && ocerz_jit_pc_in_arena(fvm, hpc) && (*hpc & 0xffff83e0u) == 0xa9bf03e0u &&
-            (uint64_t)(uintptr_t)si->si_addr - (uc->uc_mcontext->__ss.__sp - 16) < 32) {
+            (uint64_t)(uintptr_t)si->si_addr - (ocerz_uc_sp(OCERZ_MC(uc)) - 16) < 32) {
             depth = 1;
-            ocerz_jit_fault_recover_regs(fvm, hpc, uc->uc_mcontext->__ss.__x, g_cur_cpu);
-            ocerz_jit_fault_recover_xmm(fvm, hpc, uc->uc_mcontext->__ns.__v, g_cur_cpu);
+            ocerz_jit_fault_recover_regs(fvm, hpc, ocerz_uc_xs(OCERZ_MC(uc)), g_cur_cpu);
+            ocerz_jit_fault_recover_xmm(fvm, hpc, ocerz_uc_vregs(OCERZ_MC(uc)), g_cur_cpu);
             ocerz_jit_fault_recover_flags(fvm, hpc, g_cur_cpu);
             ocerz_flags_materialize(g_cur_cpu);
             uint64_t jrip;
@@ -2457,7 +2469,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
                 g_cur_cpu->interp_once = 1;
                 if (ENV_SET("OCERZ_RASLOG"))
                     fprintf(stderr, "ocerz: host RAS overflow[%d] at rip=%#llx sp=%#llx: CALL via interpreter\n",
-                            (int)getpid(), (unsigned long long)jrip, (unsigned long long)uc->uc_mcontext->__ss.__sp);
+                            (int)getpid(), (unsigned long long)jrip, ocerz_uc_sp(OCERZ_MC(uc)));
                 ocerz_recov_note(1, jrip);
                 depth = 0;
                 siglongjmp(*g_sig_recover, 1);
@@ -2468,7 +2480,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
 
     if (align_fault && depth == 0 && ctx) {
         const ucontext_t *uc = (const ucontext_t *)ctx;
-        const void *hpc = (const void *)(uintptr_t)uc->uc_mcontext->__ss.__pc;
+        const void *hpc = (const void *)(uintptr_t)ocerz_uc_pc(OCERZ_MC(uc));
         struct OcerzVM *pvm = g_cur_cpu ? g_cur_cpu->vm : g_vm;
         if (pvm && ocerz_jit_pc_in_arena(pvm, hpc)) {
             int hp = ocerz_jit_hotpatch_align(pvm, hpc);
@@ -2481,12 +2493,12 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
     }
     if (align_fault && depth == 0 && g_cur_cpu && g_sig_recover && ctx) {
         const ucontext_t *uc = (const ucontext_t *)ctx;
-        const void *hpc = (const void *)(uintptr_t)uc->uc_mcontext->__ss.__pc;
+        const void *hpc = (const void *)(uintptr_t)ocerz_uc_pc(OCERZ_MC(uc));
         struct OcerzVM *fvm = g_cur_cpu->vm;
         if (fvm && ocerz_jit_pc_in_arena(fvm, hpc)) {
             depth = 1;
-            ocerz_jit_fault_recover_regs(fvm, hpc, uc->uc_mcontext->__ss.__x, g_cur_cpu);
-            ocerz_jit_fault_recover_xmm(fvm, hpc, uc->uc_mcontext->__ns.__v, g_cur_cpu);
+            ocerz_jit_fault_recover_regs(fvm, hpc, ocerz_uc_xs(OCERZ_MC(uc)), g_cur_cpu);
+            ocerz_jit_fault_recover_xmm(fvm, hpc, ocerz_uc_vregs(OCERZ_MC(uc)), g_cur_cpu);
             ocerz_jit_fault_recover_flags(fvm, hpc, g_cur_cpu);
             ocerz_flags_materialize(g_cur_cpu);
             uint64_t jrip;
@@ -2508,7 +2520,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
     if ((sig == SIGSEGV || sig == SIGBUS) && !align_fault && depth == 0 &&
         g_cur_cpu && g_sig_recover && ctx) {
         const ucontext_t *uc = (const ucontext_t *)ctx;
-        uint64_t esr = uc->uc_mcontext->__es.__esr;
+        uint64_t esr = ocerz_uc_esr(OCERZ_MC(uc));
         uint32_t ec = (uint32_t)((esr >> 26) & 0x3f);
         int armed_hit = 0;
         static __thread uint64_t retry_addr;
@@ -2521,15 +2533,15 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
                (retry_addr == (uint64_t)(uintptr_t)si->si_addr ? ++retry_n : (retry_n = 1, retry_addr = (uint64_t)(uintptr_t)si->si_addr, 1)) <= 4)))) {
             if (armed_hit != 2) retry_n = 0;
             struct OcerzVM *fvm = g_cur_cpu->vm;
-            const void *hpc = (const void *)(uintptr_t)uc->uc_mcontext->__ss.__pc;
+            const void *hpc = (const void *)(uintptr_t)ocerz_uc_pc(OCERZ_MC(uc));
             uint64_t page = ocerz_h2g(si->si_addr) & ~(OCERZ_HOST_PAGE_SIZE - 1);
             uint64_t jrip = 0;
             int in_jit = fvm && ocerz_jit_pc_in_arena(fvm, hpc) &&
                          ocerz_jit_fault_rip(fvm, hpc, &jrip);
             if (in_jit) {
                 depth = 1;
-                ocerz_jit_fault_recover_regs(fvm, hpc, uc->uc_mcontext->__ss.__x, g_cur_cpu);
-                ocerz_jit_fault_recover_xmm(fvm, hpc, uc->uc_mcontext->__ns.__v, g_cur_cpu);
+                ocerz_jit_fault_recover_regs(fvm, hpc, ocerz_uc_xs(OCERZ_MC(uc)), g_cur_cpu);
+                ocerz_jit_fault_recover_xmm(fvm, hpc, ocerz_uc_vregs(OCERZ_MC(uc)), g_cur_cpu);
                 ocerz_jit_fault_recover_flags(fvm, hpc, g_cur_cpu);
                 ocerz_flags_materialize(g_cur_cpu);
             }
@@ -2552,7 +2564,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
     if ((sig == SIGSEGV || sig == SIGBUS) && !align_fault && depth == 0 && ctx &&
         !(g_cur_cpu && g_sig_recover) && g_vm && host_addr_is_guest_page(si->si_addr)) {
         const ucontext_t *uc = (const ucontext_t *)ctx;
-        uint64_t esr = uc->uc_mcontext->__es.__esr;
+        uint64_t esr = ocerz_uc_esr(OCERZ_MC(uc));
         uint32_t ec = (uint32_t)((esr >> 26) & 0x3f);
         if (ec != 0x20 && ec != 0x21 && (esr & (1u << 6))) {
             uint64_t ga = ocerz_h2g(si->si_addr);
@@ -2566,10 +2578,10 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
 
     if ((sig == SIGSEGV || sig == SIGBUS) && ctx && ocerz_mode != OCERZ_MODE_NATIVE) {
         ucontext_t *luc = (ucontext_t *)ctx;
-        uint64_t lpc = luc->uc_mcontext->__ss.__pc, llr = luc->uc_mcontext->__ss.__lr;
+        uint64_t lpc = ocerz_uc_pc(OCERZ_MC(luc)), llr = ocerz_uc_lr(OCERZ_MC(luc));
         if (ocerz_leaf_site(lpc, llr) != lpc) {
-            luc->uc_mcontext->__ss.__x[9] = 1;
-            luc->uc_mcontext->__ss.__pc = llr & 0x0000ffffffffffffull;
+            ocerz_uc_xs(OCERZ_MC(luc))[9] = 1;
+            ocerz_uc_set_pc(OCERZ_MC(luc), llr & 0x0000ffffffffffffull);
             return;
         }
     }
@@ -2581,10 +2593,10 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
             const ucontext_t *juc = (const ucontext_t *)ctx;
             uint64_t to = 0;
             if (ocerz_mode == OCERZ_MODE_NATIVE && juc && si->si_addr &&
-                juc->uc_mcontext->__ss.__pc == (uint64_t)(uintptr_t)si->si_addr &&
+                ocerz_uc_pc(OCERZ_MC(juc)) == (uint64_t)(uintptr_t)si->si_addr &&
                 ocerz_host_in_guest_space(si->si_addr) &&
                 ocerz_abi_bounce_from_fault(ocerz_h2g(si->si_addr), &to)) {
-                ((ucontext_t *)ctx)->uc_mcontext->__ss.__pc = to;
+                ocerz_uc_set_pc(OCERZ_MC((ucontext_t *)ctx), to);
                 return;
             }
             static volatile int reporting;
@@ -2592,7 +2604,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
                 _exit(139);
             FILE *out = diag_stream();
             const ucontext_t *buc = (const ucontext_t *)ctx;
-            uint64_t bpc = buc ? buc->uc_mcontext->__ss.__pc : 0;
+            uint64_t bpc = buc ? ocerz_uc_pc(OCERZ_MC(buc)) : 0;
             const char *blib = bf->lib ? bf->lib : "?";
             const char *bsym = bf->sym ? bf->sym : "?";
             const char *bsig = bf->sig ? bf->sig : "?";
@@ -2620,7 +2632,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
                             (unsigned long long)(fga - fbase));
                 if (buc) {
                     Dl_info di;
-                    uint64_t lr = buc->uc_mcontext->__ss.__lr;
+                    uint64_t lr = ocerz_uc_lr(OCERZ_MC(buc));
                     if (dladdr((void *)(uintptr_t)lr, &di) && di.dli_sname)
                         fprintf(out, "ocerz:   host_lr=%#llx %s in %s\n", (unsigned long long)lr,
                                 di.dli_sname, di.dli_fname ? di.dli_fname : "?");
@@ -2655,8 +2667,8 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
         ocerz_host_in_guest_space(si->si_addr)) {
         depth = 1;
         const ucontext_t *uc = (const ucontext_t *)ctx;
-        const void *hpc = uc ? (const void *)(uintptr_t)ocerz_leaf_site(uc->uc_mcontext->__ss.__pc,
-                                                                       uc->uc_mcontext->__ss.__lr)
+        const void *hpc = uc ? (const void *)(uintptr_t)ocerz_leaf_site(ocerz_uc_pc(OCERZ_MC(uc)),
+                                                                       ocerz_uc_lr(OCERZ_MC(uc)))
                              : NULL;
         struct OcerzVM *fvm = g_cur_cpu->vm;
         if (hpc && fvm)
@@ -2664,11 +2676,11 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
         int in_jit = hpc && fvm && ocerz_jit_pc_in_arena(fvm, hpc);
         if (in_jit) {
             uint64_t hx[29];
-            memcpy(hx, uc->uc_mcontext->__ss.__x, sizeof hx);
-            ocerz_leaf_guest_args(uc->uc_mcontext->__ss.__pc, uc->uc_mcontext->__ss.__lr, ocerz_low_base != 0, hx);
+            memcpy(hx, ocerz_uc_xs(OCERZ_MC(uc)), sizeof hx);
+            ocerz_leaf_guest_args(ocerz_uc_pc(OCERZ_MC(uc)), ocerz_uc_lr(OCERZ_MC(uc)), ocerz_low_base != 0, hx);
             ocerz_jit_fault_recover_regs(fvm, hpc, hx, g_cur_cpu);
             ocerz_jit_fault_recover_xmm(fvm, hpc,
-                uc->uc_mcontext->__ns.__v, g_cur_cpu);
+                ocerz_uc_vregs(OCERZ_MC(uc)), g_cur_cpu);
             ocerz_jit_fault_recover_flags(fvm, hpc, g_cur_cpu);
         }
 
@@ -2711,7 +2723,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
         uint64_t gaddr = ocerz_h2g(si->si_addr);
         int code = ocerz_addr_committed(gaddr) == 1 ? 2 : 1;
 
-        uint64_t esr = ctx ? ((const ucontext_t *)ctx)->uc_mcontext->__es.__esr : 0;
+        uint64_t esr = ctx ? ocerz_uc_esr(OCERZ_MC((const ucontext_t *)ctx)) : 0;
         uint32_t ec = (uint32_t)((esr >> 26) & 0x3f);
         int is_fetch = (ec == 0x20 || ec == 0x21);
         int is_write = !is_fetch && (esr & (1u << 6)) != 0;
@@ -2826,7 +2838,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
                             j = hex_into(j, ji.host_holds[i]);
                             j = str_into(j, "=");
                             j = hex_into(j,
-                                uc->uc_mcontext->__ss.__x[21 + i]);
+                                ocerz_uc_xs(OCERZ_MC(uc))[21 + i]);
                         }
                         j = str_into(j, "\n");
                         write(2, jb, (size_t)(j - jb));
@@ -3104,22 +3116,22 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
         int no_teb = wine_teb == 0;
         if (!no_teb) {
             const ucontext_t *uc = (const ucontext_t *)ctx;
-            const void *hpc = uc ? (const void *)(uintptr_t)uc->uc_mcontext->__ss.__pc : NULL;
+            const void *hpc = uc ? (const void *)(uintptr_t)ocerz_uc_pc(OCERZ_MC(uc)) : NULL;
             struct OcerzVM *fvm = g_cur_cpu->vm;
             uint64_t jrip = 0;
             int in_jit = hpc && fvm && ocerz_jit_pc_in_arena(fvm, hpc) &&
                          ocerz_jit_fault_rip(fvm, hpc, &jrip);
             depth = 1;
             if (in_jit) {
-                ocerz_jit_fault_recover_regs(fvm, hpc, uc->uc_mcontext->__ss.__x, g_cur_cpu);
-                ocerz_jit_fault_recover_xmm(fvm, hpc, uc->uc_mcontext->__ns.__v, g_cur_cpu);
+                ocerz_jit_fault_recover_regs(fvm, hpc, ocerz_uc_xs(OCERZ_MC(uc)), g_cur_cpu);
+                ocerz_jit_fault_recover_xmm(fvm, hpc, ocerz_uc_vregs(OCERZ_MC(uc)), g_cur_cpu);
                 ocerz_jit_fault_recover_flags(fvm, hpc, g_cur_cpu);
                 g_cur_cpu->rip = jrip;
             } else {
                 g_cur_cpu->rip = g_cur_cpu->cur_rip;
             }
             ocerz_flags_materialize(g_cur_cpu);
-            uint64_t wesr = uc ? uc->uc_mcontext->__es.__esr : 0;
+            uint64_t wesr = uc ? ocerz_uc_esr(OCERZ_MC(uc)) : 0;
             uint32_t wec = (uint32_t)((wesr >> 26) & 0x3f);
             int wfetch = (wec == 0x20 || wec == 0x21);
             int wwrite = !wfetch && (wesr & (1u << 6)) != 0;
@@ -3191,7 +3203,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
                     t = str_into(t, " addr=");
                     t = hex_into(t, (uint64_t)(uintptr_t)si->si_addr);
                     t = str_into(t, " host_pc=");
-                    t = hex_into(t, uc ? uc->uc_mcontext->__ss.__pc : 0);
+                    t = hex_into(t, uc ? ocerz_uc_pc(OCERZ_MC(uc)) : 0);
                     t = str_into(t, " rip=");
                     t = hex_into(t, g_cur_cpu->rip);
                     t = str_into(t, " cur_rip=");
@@ -3201,8 +3213,8 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
                     t = str_into(t, " gs=");
                     t = hex_into(t, g_cur_cpu->gs_base);
                     OcerzJitFaultInfo wji;
-                    if (uc && g_cur_cpu->vm && ocerz_jit_pc_in_arena(g_cur_cpu->vm, (const void *)(uintptr_t)uc->uc_mcontext->__ss.__pc) &&
-                        ocerz_jit_fault_info(g_cur_cpu->vm, (const void *)(uintptr_t)uc->uc_mcontext->__ss.__pc, &wji)) {
+                    if (uc && g_cur_cpu->vm && ocerz_jit_pc_in_arena(g_cur_cpu->vm, (const void *)(uintptr_t)ocerz_uc_pc(OCERZ_MC(uc))) &&
+                        ocerz_jit_fault_info(g_cur_cpu->vm, (const void *)(uintptr_t)ocerz_uc_pc(OCERZ_MC(uc)), &wji)) {
                         t = str_into(t, " jit-block=");
                         t = hex_into(t, wji.block_rip);
                         t = str_into(t, " insn=");
@@ -3210,9 +3222,9 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
                         t = str_into(t, " hoff=");
                         t = hex_into(t, wji.host_word);
                         t = str_into(t, " hinsn=");
-                        t = hex_into(t, *(const uint32_t *)(uintptr_t)uc->uc_mcontext->__ss.__pc);
+                        t = hex_into(t, (uint64_t)ocerz_uc_pc(OCERZ_MC(uc)));
                         t = str_into(t, " esr=");
-                        t = hex_into(t, uc->uc_mcontext->__es.__esr);
+                        t = hex_into(t, ocerz_uc_esr(OCERZ_MC(uc)));
                     }
                     t = str_into(t, "\n");
                     write(2, tb, (size_t)(t - tb));
@@ -3222,10 +3234,10 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
                     if (uc && getenv("OCERZ_WILDDUMP")) {
                         t = tb;
                         t = str_into(t, "ocerz: WILD-HOST-BT ");
-                        t = hex_into(t, uc->uc_mcontext->__ss.__pc);
+                        t = hex_into(t, ocerz_uc_pc(OCERZ_MC(uc)));
                         t = str_into(t, " ");
-                        t = hex_into(t, uc->uc_mcontext->__ss.__lr);
-                        uint64_t fp = uc->uc_mcontext->__ss.__fp;
+                        t = hex_into(t, ocerz_uc_lr(OCERZ_MC(uc)));
+                        uint64_t fp = ocerz_uc_fp(OCERZ_MC(uc));
                         for (int i = 0; i < 24 && fp && !(fp & 7); i++) {
                             uint64_t fr[2];
                             mach_vm_size_t got = 0;
@@ -3262,7 +3274,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
         if (ctx) {
             const ucontext_t *uc = (const ucontext_t *)ctx;
             p = str_into(p, " host_pc=");
-            p = hex_into(p, uc->uc_mcontext->__ss.__pc);
+            p = hex_into(p, ocerz_uc_pc(OCERZ_MC(uc)));
         }
         p = str_into(p, " gaddr=");
         p = hex_into(p, ocerz_host_in_guest_space(si->si_addr) ? ocerz_h2g(si->si_addr) : 0);
@@ -3289,13 +3301,13 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
     p = hex_into(p, (uint64_t)(uintptr_t)si->si_addr);
     if (ctx) {
         const ucontext_t *uc = (const ucontext_t *)ctx;
-        uint64_t hpc = uc->uc_mcontext->__ss.__pc;
+        uint64_t hpc = ocerz_uc_pc(OCERZ_MC(uc));
         p = str_into(p, " host_pc=");
         p = hex_into(p, hpc);
         p = str_into(p, " host_insn=");
         p = hex_into(p, *(const uint32_t *)(uintptr_t)hpc);
         p = str_into(p, " host_lr=");
-        p = hex_into(p, uc->uc_mcontext->__ss.__lr);
+        p = hex_into(p, ocerz_uc_lr(OCERZ_MC(uc)));
         p = str_into(p, " slide=");
         p = hex_into(p, g_image_slide);
         p = str_into(p, " ocerz_base=");
@@ -3311,7 +3323,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
                 p = hex_into(p, hpc - ibase);
             }
             Dl_info di;
-            uint64_t lr = uc->uc_mcontext->__ss.__lr;
+            uint64_t lr = ocerz_uc_lr(OCERZ_MC(uc));
             if (dladdr((void *)(uintptr_t)lr, &di) && di.dli_fname) {
                 p = str_into(p, "\n  host_lr is in ");
                 p = str_into(p, di.dli_fname);
@@ -3323,17 +3335,17 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
         p = str_into(p, "\n  host-x:");
         for (int i = 0; i < 29; i++) {
             p = str_into(p, i % 8 == 0 ? "\n    " : " ");
-            p = hex_into(p, uc->uc_mcontext->__ss.__x[i]);
+            p = hex_into(p, ocerz_uc_xs(OCERZ_MC(uc))[i]);
         }
         p = str_into(p, " fp=");
-        p = hex_into(p, uc->uc_mcontext->__ss.__fp);
+        p = hex_into(p, ocerz_uc_fp(OCERZ_MC(uc)));
         p = str_into(p, " lr=");
-        p = hex_into(p, uc->uc_mcontext->__ss.__lr);
+        p = hex_into(p, ocerz_uc_lr(OCERZ_MC(uc)));
         p = str_into(p, " sp=");
-        p = hex_into(p, uc->uc_mcontext->__ss.__sp);
+        p = hex_into(p, ocerz_uc_sp(OCERZ_MC(uc)));
         write(2, buf, (size_t)(p - buf)); p = buf;
         if (sig == SIGILL) {
-            uint64_t pc0 = uc->uc_mcontext->__ss.__pc;
+            uint64_t pc0 = ocerz_uc_pc(OCERZ_MC(uc));
             const uint32_t *cb, *ce;
             if (g_vm && ocerz_jit_code_range(g_vm, &cb, &ce)) {
                 p = str_into(p, "  jit-owner=");
@@ -3382,7 +3394,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
                 }
                 {
                     uint32_t w[64];
-                    vm_size_t got = 0;
+                    mach_vm_size_t got = 0;
                     if (mach_vm_read_overwrite(mach_task_self(), pc0 - 0x80, sizeof w,
                                                (mach_vm_address_t)(uintptr_t)w, (mach_vm_size_t *)&got) == KERN_SUCCESS && got == sizeof w) {
                         p = str_into(p, "  mem@pc-80:");
@@ -3399,8 +3411,8 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
         }
         p = str_into(p, "  host-stack:");
         {
-            uint64_t a0 = uc->uc_mcontext->__ss.__sp;
-            vm_size_t got = 0;
+            uint64_t a0 = ocerz_uc_sp(OCERZ_MC(uc));
+            mach_vm_size_t got = 0;
             uint64_t w[12];
             if (mach_vm_read_overwrite(mach_task_self(), a0, sizeof w,
                                        (mach_vm_address_t)(uintptr_t)w, (mach_vm_size_t *)&got) == KERN_SUCCESS)
@@ -3412,7 +3424,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
         p = str_into(p, "\n");
         write(2, buf, (size_t)(p - buf)); p = buf;
         p = str_into(p, " host_bt=");
-        uint64_t fp = uc->uc_mcontext->__ss.__fp;
+        uint64_t fp = ocerz_uc_fp(OCERZ_MC(uc));
         for (int i = 0; i < 8 && fp && (fp & 7) == 0 && ocerz_addr_readable(fp) && ocerz_addr_readable(fp + 8); i++) {
             uint64_t ret = *(const uint64_t *)(uintptr_t)(fp + 8);
             if (!ret) break;
@@ -3660,7 +3672,11 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
 
 int ocerz_vm_init(OcerzVM *vm)
 {
+    #if defined(__APPLE__)
     g_image_slide = (uint64_t)_dyld_get_image_vmaddr_slide(0);
+#else
+    g_image_slide = 0;
+#endif
     memset(vm, 0, sizeof *vm);
     vm->cpu.vm = vm;
     ocerz_cpu_reset(&vm->cpu);
@@ -3772,6 +3788,8 @@ static void threaddump_handler(int sig, siginfo_t *si, void *ctx)
 
 static void portdump_handler(int sig, siginfo_t *si, void *ctx)
 {
+#if defined(__APPLE__)
+
     (void)sig; (void)si; (void)ctx;
     mach_port_name_array_t names = NULL;
     mach_port_type_array_t types = NULL;
@@ -3904,6 +3922,10 @@ static void portdump_handler(int sig, siginfo_t *si, void *ctx)
                   ncnt * sizeof(*names));
     vm_deallocate(mach_task_self(), (vm_address_t)(uintptr_t)types,
                   tcnt * sizeof(*types));
+
+#else
+    (void)sig; (void)si; (void)ctx;
+#endif
 }
 
 static void ocerz_install_kick_handler(void);
