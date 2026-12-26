@@ -466,5 +466,9 @@ static inline int pthread_setcancelstate(int state, int *oldstate)
 { (void)state; if (oldstate) *oldstate = PTHREAD_CANCEL_ENABLE; return 0; }
 #endif
 
+/* ---- dyld shared cache range: no such thing on Linux/Android ----------- */
+static inline const void *_dyld_get_shared_cache_range(size_t *length)
+{ if (length) *length = 0; return 0; }
+
 #endif /* !__APPLE__ */
 #endif /* OCERZ_ANDROID_COMPAT_H */
