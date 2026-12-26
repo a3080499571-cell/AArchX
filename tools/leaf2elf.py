@@ -10,8 +10,9 @@ import re, sys
 
 def convert(text: str) -> str:
     t = re.sub(r'(?<![\w])_ocerz_', 'ocerz_', text)
-    t = t.replace('ocerz_leaf_declined@PAGE', 'ocerz_leaf_declined')
+    # PAGEOFF before PAGE: the latter is a prefix of the former
     t = t.replace('ocerz_leaf_declined@PAGEOFF', ':lo12:ocerz_leaf_declined')
+    t = t.replace('ocerz_leaf_declined@PAGE', 'ocerz_leaf_declined')
     names = ['ocerz_leaf_lo', 'ocerz_leaf_hi', 'ocerz_leaf_strlen', 'ocerz_leaf_strnlen',
              'ocerz_leaf_strcmp', 'ocerz_leaf_strncmp', 'ocerz_leaf_memcmp', 'ocerz_leaf_strchr',
              'ocerz_leaf_memchr', 'ocerz_leaf_memmove', 'ocerz_leaf_memset', 'ocerz_leaf_call',
