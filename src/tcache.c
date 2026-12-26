@@ -146,22 +146,30 @@
 #include "ocerz/types.h"
 
 #include <arm_acle.h>
+#if defined(__APPLE__)
 #include <compression.h>
+#else
+#include "ocerz/android_compat.h"
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <sys/file.h>
 #include <fcntl.h>
+#if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <os/lock.h>
+#endif
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/mount.h>
 #include <sys/stat.h>
+#if defined(__APPLE__)
+#include <sys/mount.h>
 #include <sys/sysctl.h>
+#endif
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -2062,7 +2070,11 @@ void ocerz_tcache_child(void)
     pthread_mutex_init(&g_qlock, NULL);
     pthread_cond_init(&g_qwork, NULL);
     pthread_cond_init(&g_qdone, NULL);
+#if defined(__APPLE__)
     g_plock = OS_UNFAIR_LOCK_INIT;
+#else
+    pthread_mutex_init(&g_plock, NULL);
+#endif
     g_writer = 0;
     g_qn = 0;
     g_busy = 0;
