@@ -30,6 +30,7 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/smoke_exec tests/android/smoke_exec.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/run_hello tests/android/run_hello.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_tso tests/android/test_tso.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_tso_mt tests/android/test_tso_mt.c -ldl
 
       - name: Inspect the shared library
         run: |
@@ -51,6 +52,7 @@ jobs:
             out/smoke_exec
             out/run_hello
             out/test_tso
+            out/test_tso_mt
             tests/android/data/x86_add3
             tests/android/data/x86_hello
 
@@ -87,3 +89,9 @@ jobs:
             grep -q "exit=0" "tso-$m.txt"
           done
           echo "TSO OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_tso_mt" tests/android/test_tso_mt.c -ldl
+          "$OUT/test_tso_mt" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_hello" adaptive | tee "mt-adaptive.txt"
+          grep -q "before=5 after=6" "mt-adaptive.txt"
+          "$OUT/test_tso_mt" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_hello" relaxed | tee "mt-relaxed.txt"
+          grep -q "before=5 after=5" "mt-relaxed.txt"
+          echo "TSO MT OK"
