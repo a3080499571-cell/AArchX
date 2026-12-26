@@ -30,7 +30,7 @@ jobs:
             if "$cc" -target aarch64-linux-android24 -march=armv8.1-a -O2 -Iinclude -c "src/$f.c" -o "/tmp/obj/$f.o" 2>"/tmp/obj/$f.err"; then
               echo "OK   $f ($(stat -c%s /tmp/obj/$f.o) bytes)"
             else
-              echo "FAIL $f"; head -20 "/tmp/obj/$f.err"; fail=$((fail+1))
+              echo "FAIL $f"; grep -E "error:|fatal" "/tmp/obj/$f.err" | head -15; tail -5 "/tmp/obj/$f.err"; fail=$((fail+1))
             fi
           done
           echo "=== failed=$fail ==="
