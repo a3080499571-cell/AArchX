@@ -22,14 +22,26 @@ jobs:
       - name: Build libocerz.so for Android (bionic)
         run: bash scripts/build-android.sh "${{ steps.ndk.outputs.ndk-path }}" "$PWD/out"
 
+      - name: Build dlopen smoke test (bionic)
+        run: |
+          ndk="${{ steps.ndk.outputs.ndk-path }}"
+          cc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          "$cc" -target aarch64-linux-android24 -O2 -o out/smoke_android tests/android/smoke_android.c -ldl
+
       - name: Inspect the shared library
         run: |
           SO=out/libocerz.so
-          ls -l "$SO"
+          ls -l "$SO" out/smoke_android
           readelf -h "$SO" | grep -E "Class|Machine|Type"
           echo "--- undefined ocerz symbols (must be 0) ---"
           nm -D --undefined-only "$SO" 2>/dev/null | grep -c ocerz_ || true
           echo "--- exported entry points ---"
           nm -D --defined-only "$SO" 2>/dev/null | grep -E "ocerz_jit_create|ocerz_jit_step|ocerz_load_image|ocerz_vm_init|ocerz_cpu_reset" | head
-          echo "--- undefined libc symbols allowed to resolve at load time ---"
-          nm -D --undefined-only "$SO" 2>/dev/null | wc -l
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-aarchx
+          path: |
+            out/libocerz.so
+            out/smoke_android
