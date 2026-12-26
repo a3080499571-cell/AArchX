@@ -63,6 +63,12 @@ int ocerz_jit_signal_stop(struct OcerzVM *vm, OcerzCPU *cpu, const void *host_pc
 void ocerz_jit_signal_unstop(struct OcerzVM *vm, OcerzCPU *cpu);
 
 void ocerz_jit_require_ordered(struct OcerzVM *vm);
+/* The memory-ordering policy: OCERZ_TSO_ADAPTIVE (0, default), OCERZ_TSO_RELAXED (1,
+   plain for the whole run) or OCERZ_TSO_ORDERED (2, ordered from the start).
+   Set it before the first guest instruction runs; a process already ordered
+   stays ordered whatever this says. */
+void ocerz_jit_set_tso_mode(struct OcerzVM *vm, int mode);
+int ocerz_jit_tso_mode(const struct OcerzVM *vm);
 /* A thread that may run guest code next to the others appeared (thread, workqueue, callback, spawn): ordered memory
    from here on, unless OCERZ_SINGLE_RUNNER keeps plain code while only one thread runs guest code. */
 void ocerz_jit_thread_appears(struct OcerzVM *vm);
