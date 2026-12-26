@@ -11,7 +11,7 @@ static unsigned char vmbuf[1 << 20] __attribute__((aligned(64)));
 int main(void) {
     setenv("OCERZ_JIT_CODE_KB", "65536", 1);
     setenv("OCERZ_TCACHE", "off", 1);
-    void *h = dlopen("/tmp/libocerz9.so", RTLD_NOW | RTLD_LOCAL);
+    void *h = dlopen("/data/local/tmp/libocerz.so", RTLD_NOW | RTLD_LOCAL);
     if (!h) { printf("dlopen FAIL: %s\n", dlerror()); return 1; }
     int (*vm_init)(void*) = dlsym(h,"ocerz_vm_init");
     int (*mem_init)(uint64_t,uint64_t) = dlsym(h,"ocerz_mem_init");
@@ -23,7 +23,7 @@ int main(void) {
     if (mem_init(0x100000000ull, 0x900000000ull) != 0) { printf("mem_init FAIL\n"); return 3; }
     if (vm_init(vmbuf) != 0) { printf("vm_init FAIL\n"); return 4; }
     static OcerzImage img;
-    if (load_image("/tmp/x86_add3", &img) != 0) { printf("load_image FAIL\n"); return 5; }
+    if (load_image("/data/local/tmp/x86_add3", &img) != 0) { printf("load_image FAIL\n"); return 5; }
     printf("entry=%#llx pie=%d\n", (unsigned long long)img.entry, img.is_pie);
     if (install_handlers) install_handlers(vmbuf);
     uint64_t sb = map_anywhere(1<<20, 3);
