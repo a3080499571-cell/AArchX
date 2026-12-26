@@ -84,6 +84,8 @@ int ocerz_android_ordering_state(void)
 /* Run the x86_64 Mach-O at `path` with the given argv (argv[0] is the image
    path).  Returns the guest exit code, or a negative number on a setup
    failure: -1 mem_init, -2 vm_init, -3 load_image, -4 setup_stack. */
+int ocerz_android_bind_imports(const char *path, int *unknown_out);
+
 int ocerz_android_run(const char *path, int argc, char **argv, char **envp)
 {
     if (ocerz_android_mem_init() != 0)
@@ -113,6 +115,12 @@ int ocerz_android_run(const char *path, int argc, char **argv, char **envp)
     if (ocerz_setup_stack(&g_vm, &g_vm.image, argc, argv, envp) != OCERZ_OK)
         return -4;
 
+    {
+        int unknown = 0;
+        int n = ocerz_android_bind_imports(path, &unknown);
+        if (n > 0 || unknown > 0)
+            fprintf(stderr, "ocerz: bound %d imports, %d unknown\n", n, unknown);
+    }
     g_vm.cpu.rip = g_vm.image.entry;
     return ocerz_vm_run(&g_vm);
 }
