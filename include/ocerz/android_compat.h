@@ -454,5 +454,17 @@ static inline void backtrace_symbols_fd(void *const *buf, int size, int fd)
 { (void)buf; (void)size; (void)fd; }
 #endif
 
+/* ---- pthread cancel state: bionic declares it only in some API levels --- */
+#if defined(__BIONIC__)
+#ifndef PTHREAD_CANCEL_DISABLE
+#define PTHREAD_CANCEL_DISABLE 1
+#endif
+#ifndef PTHREAD_CANCEL_ENABLE
+#define PTHREAD_CANCEL_ENABLE 0
+#endif
+static inline int pthread_setcancelstate(int state, int *oldstate)
+{ (void)state; if (oldstate) *oldstate = PTHREAD_CANCEL_ENABLE; return 0; }
+#endif
+
 #endif /* !__APPLE__ */
 #endif /* OCERZ_ANDROID_COMPAT_H */
