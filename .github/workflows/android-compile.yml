@@ -79,3 +79,9 @@ jobs:
           "$OUT/run_hello" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_hello" | tee out.txt
           grep -q "hello from x86_64 on Android" out.txt
           echo "SMOKE OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_tso" tests/android/test_tso.c -ldl
+          for m in adaptive relaxed ordered; do
+            "$OUT/test_tso" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_hello" "$m" | tee "tso-$m.txt"
+            grep -q "exit=0" "tso-$m.txt"
+          done
+          echo "TSO OK"
