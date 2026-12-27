@@ -47,6 +47,7 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_vararg tests/android/test_vararg.c out/host_vfmt_stub.o -ldl
           "$cc" -target aarch64-linux-android24 -O2 -c tests/android/src/host_va1_stub.s -o out/host_va1_stub.o
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_va1 tests/android/test_va1.c out/host_va1_stub.o -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_class tests/android/test_objc_class.c -ldl
 
       - name: Inspect the shared library
         run: |
@@ -83,6 +84,7 @@ jobs:
             out/test_dylib_run
             out/test_vararg
             out/test_va1
+            out/test_objc_class
             tests/android/data/x86_add3
             tests/android/data/x86_hello
             tests/android/data/x86_thr
@@ -97,6 +99,7 @@ jobs:
             tests/android/data/dytest
             tests/android/data/x86_vararg
             tests/android/data/x86_va1
+            tests/android/data/x86_objc_class
 
   linux-arm-run:
     runs-on: ubuntu-24.04-arm
@@ -202,3 +205,8 @@ jobs:
           "$OUT/test_va1" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_va1" | tee va1.txt
           grep -q "exit 169" va1.txt
           echo "VA1 OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_objc_class" tests/android/test_objc_class.c -ldl
+          "$OUT/test_objc_class" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_objc_class" | tee objc_class.txt
+          grep -q "callbacks add=10(want 10) twice=14(want 14) plusOne=8(want 8)" objc_class.txt
+          grep -q "\[exit code 0\] want 0" objc_class.txt
+          echo "OBJC CLASS OK"
