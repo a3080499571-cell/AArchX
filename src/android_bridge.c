@@ -30,6 +30,7 @@
 #include "ocerz/cpu.h"
 #include "ocerz/interp.h"
 #include "ocerz/abi.h"
+#include "ocerz/mem.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -187,6 +188,20 @@ int ocerz_abi_perform(const OcerzAbiSig *sig, const void *fn, OcerzCPU *cpu);
 
 int ocerz_android_objc_msgsend(OcerzCPU *cpu);
 
+/* The generic signature `l(LLLLLL)` hands the host six 64-bit integers.  A pointer
+ * argument arrived as a guest address, and the host function needs a host address:
+ * the notation's 'p' class does that (ocerz_g2h) but a generic signature has no 'p'.
+ * So for an entry whose signature is the generic one, every argument that lands in
+ * the guest arena is converted here before the call, and a result that lands in the
+ * host address space is converted back (h2g).  With identity memory the conversion
+ * is a no-op (guest_base == 0) and this changes nothing. */
+static int is_generic_sig(const struct android_bridge_entry *e)
+{
+    return e->notation && strcmp(e->notation, "l(LLLLLL)") == 0;
+}
+
+static const int g_guest_arg_regs[6] = { OCERZ_RDI, OCERZ_RSI, OCERZ_RDX, OCERZ_RCX, OCERZ_R8, OCERZ_R9 };
+
 int ocerz_android_bridge_call(int number, OcerzCPU *cpu)
 {
     if (number < 0 || number >= g_entries_n)
@@ -196,6 +211,32 @@ int ocerz_android_bridge_call(int number, OcerzCPU *cpu)
         return ocerz_android_objc_msgsend(cpu);
     if (!e->have_sig || !e->fn)
         return OCERZ_EUNSUP;
+
+    if (is_generic_sig(e)) {
+        /* guest address -> host address for each argument that is one; undo after */
+        int conv = 0;
+        uint64_t saved[6];
+        for (int i = 0; i < 6; i++) {
+            uint64_t v = cpu->gpr[g_guest_arg_regs[i]];
+            saved[i] = v;
+            if (v >= ocerz_arena_lo && v < ocerz_arena_hi && ocerz_guest_base != 0) {
+                cpu->gpr[g_guest_arg_regs[i]] = (uint64_t)(uintptr_t)ocerz_g2h(v);
+                conv++;
+            }
+        }
+        if (conv) {
+            uint64_t saved_rip = cpu->rip;
+            uint64_t saved_rsp = cpu->gpr[OCERZ_RSP];
+            int rc = ocerz_abi_perform(&e->sig, e->fn, cpu);
+            cpu->rip = saved_rip;
+            cpu->gpr[OCERZ_RSP] = saved_rsp;
+            /* the result may be a host address: give it back as a guest one */
+            uint64_t r = cpu->gpr[OCERZ_RAX];
+            if (ocerz_h2g((const void *)(uintptr_t)r) != r)
+                cpu->gpr[OCERZ_RAX] = ocerz_h2g((const void *)(uintptr_t)r);
+            return rc;
+        }
+    }
 
     /* ocerz_abi_perform is the bridge of a `call` instruction: when it returns
        it pops a return address off the guest stack into cpu->rip (that is how
