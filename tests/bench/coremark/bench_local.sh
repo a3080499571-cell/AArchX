@@ -52,6 +52,17 @@ done
 echo "=== [2] qemu-x86_64-static: x86_64 Linux ELF ==="
 qemu-x86_64-static "$Q/coremark_x86" | grep -E "CoreMark Size|Total time|Iterations/Sec|crcstate"
 
+# ---- 2b) the same CoreMark as a normal glibc-linked x86_64 ELF: what box64, FEX
+#          and cross86 expect (they wrap the host's libc rather than emulate syscalls)
+G=$OUT/x86_elf; rm -rf "$G"; mkdir -p "$G"
+if command -v x86_64-linux-gnu-gcc >/dev/null 2>&1; then
+  x86_64-linux-gnu-gcc -O2 -I"$HERE/shared" -I"$HERE/native" -DITERATIONS=$IT \
+      -DFLAGS_STR=\"-O2\" -DPERFORMANCE_RUN=1 -DVALIDATION_RUN=0 -DPROFILE_RUN=0 \
+      "$HERE/shared/core_main.c" "$HERE/shared/core_list_join.c" "$HERE/shared/core_matrix.c" \
+      "$HERE/shared/core_state.c" "$HERE/shared/core_util.c" "$HERE/native/core_portme.c" \
+      -o "$G/coremark_glibc_x86" 2>/dev/null || rm -f "$G/coremark_glibc_x86"
+fi
+
 # ---- 3) native aarch64 (gcc, CoreMark's own posix port)
 N=$OUT/native; rm -rf "$N"; mkdir -p "$N"
 if command -v gcc >/dev/null 2>&1; then
