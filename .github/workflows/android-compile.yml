@@ -42,6 +42,7 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_mmap tests/android/test_mmap.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_io tests/android/test_io.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_ptr2 tests/android/test_ptr2.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_dylib_run tests/android/test_dylib_run.c -ldl
 
       - name: Inspect the shared library
         run: |
@@ -75,6 +76,7 @@ jobs:
             out/test_mmap
             out/test_io
             out/test_ptr2
+            out/test_dylib_run
             tests/android/data/x86_add3
             tests/android/data/x86_hello
             tests/android/data/x86_thr
@@ -86,6 +88,7 @@ jobs:
             tests/android/data/x86_mmap
             tests/android/data/x86_io
             tests/android/data/x86_ptrtest
+            tests/android/data/dytest
 
   linux-arm-run:
     runs-on: ubuntu-24.04-arm
@@ -174,3 +177,7 @@ jobs:
           "$OUT/test_ptr2" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_ptrtest" | tee ptr2.txt
           grep -q "saw 'hi'" ptr2.txt
           echo "PTR OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_dylib_run" tests/android/test_dylib_run.c -ldl
+          "$OUT/test_dylib_run" "$OUT/libocerz.so" "$PWD/tests/android/data/dytest/main_dylib" | tee dylib.txt
+          grep -q "exit 42" dylib.txt
+          echo "DYLIB OK"
