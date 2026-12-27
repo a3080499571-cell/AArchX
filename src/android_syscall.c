@@ -31,6 +31,7 @@
 #include <unistd.h>
 
 #include "ocerz/jit.h"
+#include "ocerz/flags.h"
 
 #define SYSRET_FLAGS_OK   (OCERZ_PF | OCERZ_AF)
 #define SYSRET_FLAGS_ERR  (OCERZ_CF | OCERZ_ZF | OCERZ_PF)
@@ -299,6 +300,348 @@ static int sockaddr_to_guest(uint64_t g, int maxlen, const struct sockaddr *sa, 
     return 0;
 }
 
+
+/* ---- signal delivery ------------------------------------------------------
+ * A guest that installs a handler with sigaction(46) must actually see it run:
+ * the frame is the one Apple's x86_64 kernel builds (a ucontext holding a
+ * sigcontext with the guest registers, a siginfo, the handler called with the
+ * Darwin trampoline arguments), and sigreturn(184) puts the registers back.
+ *
+ * What the guest's handler expects (oc_... names are the Apple layout):
+ *   handler is called at *its* address with (rdi = handler (the trampoline
+ *   calls it), rsi/rdx/rcx/r8/r9 = the Darwin sigaction calling convention:
+ *   the trampoline itself is entered at sa->tramp with rdi = handler,
+ *   edx = sig, rcx = siginfo, r8 = ucontext, r9 = ucontext+sigreturn token).
+ * The trampoline (a tiny x86 stub) calls the handler and then makes the
+ * sigreturn syscall; guest code must only ever run translated, so the page
+ * holding it is a guest page, mapped read-exec.
+ *
+ * sigaction's struct on x86_64 Darwin (sys/signal.h): handler(8), mask(4),
+ * flags(4), tramp(8) -- the trampoline the kernel calls, which libSystem's
+ * sigaction fills in with _sigtramp.  Our stub plays that part, so when the
+ * guest's act comes in with tramp == 0 we put ours in.  Struct sizes and the
+ * frame layout (mcontext 1032 / ucontext 768 / siginfo 104) are Apple's. */
+
+#define A_SIG_MCTX_SIZE 1032u
+#define A_SIG_MCTX_FULL_SIZE 1064u
+#define A_SIG_MCTX_FP_OFF 184u
+#define A_SIG_MCTX_FULL_FP_OFF 216u
+#define A_SIG_MCTX_FULL_DS_OFF 184u
+#define A_SIG_FP_MXCSR_OFF 32u
+#define A_SIG_FP_XMM_OFF 168u
+#define A_SIG_FP_YMMH_OFF 588u
+#define A_SIG_REDZONE 128u
+#define A_SIG_UCTX_SIZE 768u
+#define A_SIG_SIGINFO_SIZE 104u
+#define A_SIG_UCTX_SEGBASE_COOKIE 0x4f4345525a534547ull
+#define A_SIG_UC_SET_ALT_STACK 0x40000000u
+#define A_SIG_UC_RESET_ALT_STACK 0x80000000u
+#define A_SIG_USER_CS64 0x2bu
+#define A_SIG_USER_DS64 0x23u
+#define A_SIG_NSIG 64
+#define A_SIG_SA_ONSTACK 0x0001u
+#define A_SIG_SA_NODEFER 0x0010u
+
+struct android_sigact {
+    uint64_t handler;
+    uint64_t tramp;
+    uint32_t mask;
+    uint32_t flags;
+};
+static struct android_sigact g_sigact[A_SIG_NSIG];
+
+/* The trampoline: what libSystem's _sigtramp does.  Entered with the Darwin
+ * convention (rdi handler, edx sig, rcx siginfo, r8 ucontext, r9 ucontext);
+ * it realigns the stack, calls the handler(sig, siginfo, ucontext), then calls
+ * sigreturn(ucontext, UC_FLAVOR=0, token=r9) as syscall 184 (class 2).  ud2
+ * after the syscall: a failed sigreturn stops the thread instead of running
+ * into whatever follows the buffer. */
+static const uint8_t android_sigtramp_code[] = {
+    0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xe4, 0xf0, 0x48, 0x89, 0xf8, 0x4c,
+    0x89, 0xc3, 0x4d, 0x89, 0xcc, 0x89, 0xd7, 0x48, 0x89, 0xce, 0x4c, 0x89,
+    0xc2, 0xff, 0xd0, 0x48, 0x89, 0xdf, 0xbe, 0x1e, 0x00, 0x00, 0x00, 0x4c,
+    0x89, 0xe2, 0xb8, 0xb8, 0x00, 0x00, 0x02, 0x0f, 0x05, 0x0f, 0x0b
+};
+
+static uint64_t g_sigtramp;
+static pthread_mutex_t g_sigtramp_lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread int g_deliver_src;
+
+static uint64_t android_sigtramp(void)
+{
+    uint64_t t = __atomic_load_n(&g_sigtramp, __ATOMIC_ACQUIRE);
+    if (t)
+        return t;
+    pthread_mutex_lock(&g_sigtramp_lock);
+    t = __atomic_load_n(&g_sigtramp, __ATOMIC_ACQUIRE);
+    if (!t) {
+        uint64_t page = ocerz_map_anywhere(4096, PROT_READ | PROT_WRITE);
+        if (page) {
+            memset(ocerz_g2h(page), 0xcc, 4096);
+            memcpy(ocerz_g2h(page), android_sigtramp_code, sizeof android_sigtramp_code);
+            if (ocerz_protect(page, 4096, PROT_READ | PROT_EXEC) == OCERZ_OK) {
+                t = page;
+                __atomic_store_n(&g_sigtramp, t, __ATOMIC_RELEASE);
+            } else
+                ocerz_unmap(page, 4096);
+        }
+    }
+    pthread_mutex_unlock(&g_sigtramp_lock);
+    return t;
+}
+
+static int android_sig_catchable(int sig)
+{
+    return sig > 0 && sig < A_SIG_NSIG && g_sigact[sig].handler > 1 && g_sigact[sig].tramp != 0;
+}
+
+int ocerz_signal_deliver(OcerzCPU *cpu, int sig, uint64_t fault_addr, int si_code, uint32_t err)
+{
+    if (!cpu || !android_sig_catchable(sig))
+        return 0;
+    struct android_sigact *sa = &g_sigact[sig];
+    uint64_t asp = cpu->sig_altstack_sp, asz = cpu->sig_altstack_size;
+    int old_on_stack = cpu->sig_on_stack;
+    int use_alt = (sa->flags & A_SIG_SA_ONSTACK) && asp && !old_on_stack;
+
+    /* The frame sits below the current stack pointer (below the red zone) and
+     * is 16-byte aligned: mc, then ucontext, then siginfo, then a fake return
+     * address slot for the handler. */
+    uint32_t mcsize = A_SIG_MCTX_SIZE;
+    uint64_t top = (use_alt ? (asp + asz) : cpu->gpr[OCERZ_RSP]) - A_SIG_REDZONE;
+    uint64_t mc = (top - mcsize) & ~15ull;
+    uint64_t uc = (mc - A_SIG_UCTX_SIZE) & ~15ull;
+    uint64_t si = (uc - A_SIG_SIGINFO_SIZE) & ~15ull;
+    uint64_t newsp = si - 8;
+
+    memset(ocerz_g2h(mc), 0, mcsize);
+    memset(ocerz_g2h(uc), 0, A_SIG_UCTX_SIZE);
+    memset(ocerz_g2h(si), 0, A_SIG_SIGINFO_SIZE);
+
+    int trapno = (sig == 10 || sig == 7) ? 14 : (sig == 4 ? 6 : (sig == 5 ? 3 : 0));  /* SEGV/BUS, ILL, TRAP (Darwin) */
+    ocerz_st(mc + 0, 4, (uint32_t)trapno);
+    ocerz_st(mc + 4, 4, err);
+    ocerz_st(mc + 8, 8, fault_addr);
+    ocerz_st(mc + 16, 8, cpu->gpr[OCERZ_RAX]);
+    ocerz_st(mc + 24, 8, cpu->gpr[OCERZ_RBX]);
+    ocerz_st(mc + 32, 8, cpu->gpr[OCERZ_RCX]);
+    ocerz_st(mc + 40, 8, cpu->gpr[OCERZ_RDX]);
+    ocerz_st(mc + 48, 8, cpu->gpr[OCERZ_RDI]);
+    ocerz_st(mc + 56, 8, cpu->gpr[OCERZ_RSI]);
+    ocerz_st(mc + 64, 8, cpu->gpr[OCERZ_RBP]);
+    ocerz_st(mc + 72, 8, cpu->gpr[OCERZ_RSP]);
+    ocerz_st(mc + 80, 8, cpu->gpr[OCERZ_R8]);
+    ocerz_st(mc + 88, 8, cpu->gpr[OCERZ_R9]);
+    ocerz_st(mc + 96, 8, cpu->gpr[OCERZ_R10]);
+    ocerz_st(mc + 104, 8, cpu->gpr[OCERZ_R11]);
+    ocerz_st(mc + 112, 8, cpu->gpr[OCERZ_R12]);
+    ocerz_st(mc + 120, 8, cpu->gpr[OCERZ_R13]);
+    ocerz_st(mc + 128, 8, cpu->gpr[OCERZ_R14]);
+    ocerz_st(mc + 136, 8, cpu->gpr[OCERZ_R15]);
+    ocerz_st(mc + 144, 8, cpu->rip);
+    ocerz_flags_materialize(cpu);
+    ocerz_st(mc + 152, 8, cpu->rflags);
+    ocerz_st(mc + 160, 8, cpu->cs_sel);
+    ocerz_st(mc + A_SIG_MCTX_FP_OFF + A_SIG_FP_MXCSR_OFF, 4, cpu->mxcsr);
+    for (int i = 0; i < 16; i++)
+        ocerz_st128(mc + A_SIG_MCTX_FP_OFF + A_SIG_FP_XMM_OFF + (uint64_t)i * 16, cpu->xmm[i]);
+    for (int i = 0; i < 16; i++)
+        ocerz_st128(mc + A_SIG_MCTX_FP_OFF + A_SIG_FP_YMMH_OFF + (uint64_t)i * 16, cpu->ymmh[i]);
+
+    uint64_t old_mask = cpu->sig_mask;
+    ocerz_st(uc + 0, 4, old_on_stack ? 1u : 0u);
+    ocerz_st(uc + 4, 4, (uint32_t)old_mask);
+    ocerz_st(uc + 8, 8, cpu->sig_altstack_sp);
+    ocerz_st(uc + 16, 8, cpu->sig_altstack_size);
+    ocerz_st(uc + 24, 4, cpu->sig_on_stack ? 1u : 0u);
+    ocerz_st(uc + 40, 8, mcsize);
+    ocerz_st(uc + 48, 8, mc);
+    ocerz_st(uc + 56, 8, cpu->gs_base);
+    ocerz_st(uc + 64, 8, cpu->fs_base);
+    ocerz_st(uc + 72, 8, A_SIG_UCTX_SEGBASE_COOKIE);
+
+    ocerz_st(si + 0, 4, (uint32_t)sig);
+    ocerz_st(si + 8, 4, (uint32_t)si_code);
+    ocerz_st(si + 24, 8, fault_addr);
+
+    /* The Darwin trampoline convention: rdi = handler, edx = sig, rcx = siginfo,
+     * r8 = ucontext, r9 = ucontext (the last is the sigreturn token). */
+    cpu->gpr[OCERZ_RDI] = sa->handler;
+    cpu->gpr[OCERZ_RDX] = (uint32_t)sig;
+    cpu->gpr[OCERZ_RCX] = si;
+    cpu->gpr[OCERZ_R8] = uc;
+    cpu->gpr[OCERZ_R9] = uc;
+    cpu->gpr[OCERZ_RSP] = newsp;
+    cpu->rip = sa->tramp;
+    cpu->mode32 = 0;
+    cpu->cs_sel = A_SIG_USER_CS64;
+    cpu->seg_sel[OCERZ_SREG_CS] = A_SIG_USER_CS64;
+    if (use_alt)
+        cpu->sig_on_stack = 1;
+    cpu->sig_mask = old_mask | sa->mask;
+    if (!(sa->flags & A_SIG_SA_NODEFER) && sig > 0)
+        cpu->sig_mask |= 1ull << (sig - 1);
+    return 1;
+}
+
+int ocerz_guest_deliver_pending(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    (void)vm;
+    if (!cpu)
+        return 0;
+    int n = 0;
+    while (__atomic_load_n(&cpu->sig_pending, __ATOMIC_SEQ_CST) & ~cpu->sig_mask) {
+        uint64_t pend = __atomic_load_n(&cpu->sig_pending, __ATOMIC_SEQ_CST) & ~cpu->sig_mask;
+        int s = __builtin_ctzll(pend) + 1;
+        __atomic_and_fetch(&cpu->sig_pending, ~(1ull << (s - 1)), __ATOMIC_SEQ_CST);
+        g_deliver_src = 1;
+        if (ocerz_signal_deliver(cpu, s, 0, 0, 0)) {
+            n++;
+            cpu->sig_delivered[s]++;
+            cpu->in_sighandler++;
+        }
+    }
+    return n > 0;
+}
+
+int ocerz_signal_before_syscall(OcerzCPU *cpu, uint64_t insn_rip)
+{
+    (void)cpu; (void)insn_rip;
+    return 0;
+}
+
+/* sigaction(46): the guest's struct is handler(8), mask(4), flags(4), tramp(8).
+ * A tramp of 0 means the guest's libc did not say (or the guest passed a
+ * plain handler through signal()); we supply our trampoline, as Darwin's
+ * libSystem would have done. */
+static int android_sigaction_syscall(OcerzCPU *cpu, const uint64_t a[6])
+{
+    int sig = (int)a[0];
+    uint64_t act = a[1], oact = a[2];
+    if (sig <= 0 || sig >= A_SIG_NSIG)
+        return EINVAL;
+    if (oact) {
+        ocerz_st(oact + 0, 8, g_sigact[sig].handler);
+        ocerz_st(oact + 8, 4, (uint32_t)g_sigact[sig].mask);
+        ocerz_st(oact + 12, 4, g_sigact[sig].flags);
+        ocerz_st(oact + 16, 8, g_sigact[sig].tramp);
+    }
+    if (act) {
+        uint64_t handler = ocerz_ld(act, 8);
+        uint32_t mask = (uint32_t)ocerz_ld(act + 8, 4);
+        uint32_t flags = (uint32_t)ocerz_ld(act + 12, 4);
+        uint64_t tramp = ocerz_ld(act + 16, 8);
+        if (!tramp && handler > 1)
+            tramp = android_sigtramp();
+        g_sigact[sig].handler = handler;
+        g_sigact[sig].tramp = tramp;
+        g_sigact[sig].mask = mask;
+        g_sigact[sig].flags = flags;
+        if (!handler)
+            g_sigact[sig].tramp = 0;
+    }
+    return 0;
+}
+
+/* sigreturn(184): restore the registers, flags, mask and altstack state the
+ * frame saved, and return to the interrupted instruction. */
+static int android_sigreturn_syscall(OcerzCPU *cpu, const uint64_t a[6])
+{
+    uint64_t uc = a[0];
+    uint32_t flavor = (uint32_t)a[1];
+    if (flavor == A_SIG_UC_SET_ALT_STACK || flavor == A_SIG_UC_RESET_ALT_STACK) {
+        cpu->sig_on_stack = flavor == A_SIG_UC_SET_ALT_STACK;
+        return 0;
+    }
+    if (!uc)
+        return EINVAL;
+    uint64_t mc = ocerz_ld(uc + 48, 8);
+    if (!mc)
+        return EINVAL;
+    if (cpu->in_sighandler)
+        cpu->in_sighandler--;
+    cpu->gpr[OCERZ_RAX] = ocerz_ld(mc + 16, 8);
+    cpu->gpr[OCERZ_RBX] = ocerz_ld(mc + 24, 8);
+    cpu->gpr[OCERZ_RCX] = ocerz_ld(mc + 32, 8);
+    cpu->gpr[OCERZ_RDX] = ocerz_ld(mc + 40, 8);
+    cpu->gpr[OCERZ_RDI] = ocerz_ld(mc + 48, 8);
+    cpu->gpr[OCERZ_RSI] = ocerz_ld(mc + 56, 8);
+    cpu->gpr[OCERZ_RBP] = ocerz_ld(mc + 64, 8);
+    cpu->gpr[OCERZ_RSP] = ocerz_ld(mc + 72, 8);
+    cpu->gpr[OCERZ_R8] = ocerz_ld(mc + 80, 8);
+    cpu->gpr[OCERZ_R9] = ocerz_ld(mc + 88, 8);
+    cpu->gpr[OCERZ_R10] = ocerz_ld(mc + 96, 8);
+    cpu->gpr[OCERZ_R11] = ocerz_ld(mc + 104, 8);
+    cpu->gpr[OCERZ_R12] = ocerz_ld(mc + 112, 8);
+    cpu->gpr[OCERZ_R13] = ocerz_ld(mc + 120, 8);
+    cpu->gpr[OCERZ_R14] = ocerz_ld(mc + 128, 8);
+    cpu->gpr[OCERZ_R15] = ocerz_ld(mc + 136, 8);
+    cpu->rip = ocerz_ld(mc + 144, 8);
+    cpu->rflags = ocerz_ld(mc + 152, 8) | 0x2;
+    for (int i = 0; i < 16; i++)
+        cpu->xmm[i] = ocerz_ld128(mc + A_SIG_MCTX_FP_OFF + A_SIG_FP_XMM_OFF + (uint64_t)i * 16);
+    cpu->mxcsr = (uint32_t)ocerz_ld(mc + A_SIG_MCTX_FP_OFF + A_SIG_FP_MXCSR_OFF, 4);
+    ocerz_apply_mxcsr_round(cpu->mxcsr);
+    cpu->sig_mask = (uint32_t)ocerz_ld(uc + 4, 4);
+    cpu->sig_on_stack = (uint32_t)ocerz_ld(uc + 0, 4) != 0;
+    return 0;
+}
+
+static int android_sigprocmask_syscall(OcerzCPU *cpu, const uint64_t a[6])
+{
+    if (a[2]) {
+        uint32_t old = (uint32_t)(cpu->sig_mask & 0xffffffffu);
+        ocerz_st(a[2], 4, (uint64_t)old);
+    }
+    if (a[1]) {
+        uint32_t v = (uint32_t)ocerz_ld(a[1], 4);
+        if ((int)a[0] == 1) cpu->sig_mask |= v;
+        else if ((int)a[0] == 2) cpu->sig_mask &= ~(uint64_t)v;
+        else cpu->sig_mask = v;
+    }
+    return 0;
+}
+
+static int android_sigaltstack_syscall(OcerzCPU *cpu, const uint64_t a[6])
+{
+    if (a[1]) {
+        ocerz_st(a[1], 8, 0);
+        ocerz_st(a[1] + 8, 8, 0);
+    }
+    if (a[0]) {
+        cpu->sig_altstack_sp = ocerz_ld(a[0], 8);
+        cpu->sig_altstack_size = ocerz_ld(a[0] + 8, 8);
+    }
+    return 0;
+}
+
+static int android_kill_syscall(OcerzVM *vm, OcerzCPU *cpu, const uint64_t a[6])
+{
+    (void)vm;
+    int pid = (int)a[0];
+    int sig = (int)a[1];
+    if (sig == 0)
+        return 0;
+    if (pid != 0 && pid != (int)getpid() && pid != -1)
+        return ESRCH;
+    if (!android_sig_catchable(sig)) {
+        /* no handler: Darwin's default action for a fatal signal ends the process */
+        if (sig >= 1 && sig < 32 && sig != 9 && sig != 17 && sig != 18 && sig != 19 && sig != 28) {
+            ocerz_vm_request_exit(vm, 128 + sig);
+            cpu->terminated = 1;
+        }
+        return 0;
+    }
+    uint64_t bit = 1ull << (sig - 1);
+    if (cpu->sig_mask & bit) {
+        __atomic_or_fetch(&cpu->sig_pending, bit, __ATOMIC_SEQ_CST);
+        return 0;
+    }
+    if (!ocerz_signal_deliver(cpu, sig, 0, 0, 0))
+        __atomic_or_fetch(&cpu->sig_pending, bit, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
 int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
 {
     uint64_t rax = cpu->gpr[OCERZ_RAX];
@@ -392,38 +735,43 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             ret_ok(cpu, 0);
             break;
         }
-        case 46:               /* sigaction: recorded only (no guest signal delivery yet) */
-            ret_ok(cpu, 0);
-            break;
-        case 48: {             /* sigprocmask(how, set, oset): the guest's mask word in the cpu */
-            if (a[2]) {
-                uint32_t old = (uint32_t)(cpu->sig_mask & 0xffffffffu);
-                ocerz_st(a[2], 4, (uint64_t)old);
-            }
-            if (a[1]) {
-                uint32_t v = (uint32_t)ocerz_ld(a[1], 4);
-                if ((int)a[0] == 1) cpu->sig_mask |= v;            /* SIG_BLOCK */
-                else if ((int)a[0] == 2) cpu->sig_mask &= ~(uint64_t)v;  /* SIG_UNBLOCK */
-                else cpu->sig_mask = v;                             /* SIG_SETMASK */
-            }
+        case 46: {             /* sigaction(sig, act, oact) -- real: the handler gets a Darwin frame */
+            int e = android_sigaction_syscall(cpu, a);
+            if (e) { ret_err(cpu, e); break; }
             ret_ok(cpu, 0);
             break;
         }
-        case 53: {             /* sigaltstack(ss, oss): remember the guest's alternate stack */
-            if (a[1]) {
-                ocerz_st(a[1], 8, 0);
-                ocerz_st(a[1] + 8, 8, 0);
-            }
-            if (a[0]) {
-                cpu->sig_altstack_sp = ocerz_ld(a[0], 8);
-                cpu->sig_altstack_size = ocerz_ld(a[0] + 8, 8);
-            }
+        case 48: {             /* sigprocmask(how, set, oset) */
+            android_sigprocmask_syscall(cpu, a);
             ret_ok(cpu, 0);
             break;
         }
-        case 37:               /* kill(pid, sig): nothing to deliver to yet */
+        case 53: {             /* sigaltstack(ss, oss) */
+            android_sigaltstack_syscall(cpu, a);
             ret_ok(cpu, 0);
             break;
+        }
+        case 37: {             /* kill(pid, sig) -- delivers to this guest's handler when it has one */
+            /* ret_ok first: the handler's frame saves rax, which must be kill's return value
+               (0), not the syscall number.  android_kill_syscall then builds the frame and
+               moves rip to the trampoline. */
+            ret_ok(cpu, 0);
+            int e = android_kill_syscall(vm, cpu, a);
+            if (e) ret_err(cpu, e);
+            break;
+        }
+        case 184: {            /* sigreturn(ucontext, flavor) -- the trampoline's way back */
+            int e = android_sigreturn_syscall(cpu, a);
+            if (e) { ret_err(cpu, e); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 52: {             /* sigpending(set) */
+            if (a[0])
+                ocerz_st(a[0], 4, (uint32_t)cpu->sig_pending);
+            ret_ok(cpu, 0);
+            break;
+        }
         case 344:              /* getdirentries64(fd, buf, nbytes, basep) */
         case 196: {            /* getdirentries(fd, buf, nbytes, basep) -- 32-bit inode flavour */
             int d_fd = (int)(int64_t)a[0];
