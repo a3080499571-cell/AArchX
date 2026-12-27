@@ -116,6 +116,7 @@ jobs:
             out/test_chained
             out/test_tls
             out/test_cache
+            out/test_exc
             tests/android/data/x86_add3
             tests/android/data/x86_hello
             tests/android/data/x86_thr
