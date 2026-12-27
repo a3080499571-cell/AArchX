@@ -448,8 +448,6 @@ static void exc_register_typeinfo(const char *sym, const char *name, size_t len)
     for (size_t i = 0; i <= len; i++)
         ocerz_st(name_g + i, 1, (uint64_t)(uint8_t)name[i]);
     ocerz_st(block, 8, (uint64_t)(uintptr_t)&g_tvtable[2]);
-    uint64_t name_ptr = ocerz_ld(name_g, 8);   /* placeholder to keep order */
-    (void)name_ptr;
     ocerz_st(block + 8, 8, name_g);
     ocerz_android_bridge_register_data(sym, (const void *)(uintptr_t)block);
 }
@@ -766,8 +764,8 @@ static int compact_lookup(uint64_t pc, struct exc_cu *out)
     }
     uint32_t common_off = r32(ui + 4), common_cnt = r32(ui + 8);
     if (getenv("OCERZ_EXCLOG"))
-        fprintf(stderr, "ocerz: exc: entry_off=%#x entry_cnt=%u enc_off=%#x enc_cnt=%u common_off=%#x common_cnt=%u\n",
-                entry_off, entry_cnt, enc_off, enc_cnt, common_off, common_cnt);
+        fprintf(stderr, "ocerz: exc: entry_off=%#llx entry_cnt=%u enc_off=%#llx enc_cnt=%u common_off=%#x common_cnt=%u\n",
+                (unsigned long long)entry_off, entry_cnt, (unsigned long long)enc_off, enc_cnt, common_off, common_cnt);
     int found = 0;
     uint32_t f_off = 0, enc = 0;
     for (uint32_t j = 0; j < entry_cnt; j++) {
