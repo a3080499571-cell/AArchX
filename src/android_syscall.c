@@ -95,9 +95,51 @@ static int guest_mmap(OcerzVM *vm, OcerzCPU *cpu, const uint64_t a[6], uint64_t 
     const int anon = (flags & DARWIN_MAP_ANON) != 0 || fd < 0;
     const int fixed = (flags & DARWIN_MAP_FIXED) != 0;
     if (!anon) {
-        /* A file mapping: read it in.  Not done yet, and a zeroed mapping would be a lie. */
-        fprintf(stderr, "ocerz: mmap(file) fd=%d len=%llu not supported yet\n", fd, (unsigned long long)len);
-        return ENOSYS;
+        /* A file mapping: the file's bytes go into the guest arena.  MAP_SHARED with a
+           writable prot would need the guest's writes to reach the file -- that is not
+           done here: such a call fails with EINVAL rather than pretending.  Everything
+           else (MAP_PRIVATE, or a read-only MAP_SHARED) is a copy of the file, which is
+           what a game's data files need.  Bytes past the end of the file stay zero. */
+        if ((flags & DARWIN_MAP_SHARED) && (prot & PROT_WRITE))
+            return EINVAL;
+        if ((off & 0xfffu) != 0)
+            return EINVAL;
+        uint64_t g = 0;
+        if (fixed) {
+            if (addr == 0 || (addr & 0xfff))
+                return EINVAL;
+            uint64_t r = addr;
+            ocerz_unmap(r, len);
+            if (ocerz_map_fixed(r, len, PROT_READ | PROT_WRITE) != OCERZ_OK) {
+                if (ocerz_mem_register_range(r, r + len) != OCERZ_OK ||
+                    ocerz_map_fixed(r, len, PROT_READ | PROT_WRITE) != OCERZ_OK)
+                    return ENOMEM;
+            }
+            g = r;
+        } else {
+            g = ocerz_map_anywhere(len, PROT_READ | PROT_WRITE);
+            if (g == 0)
+                return ENOMEM;
+        }
+        /* read what the file has, from `off`, up to len */
+        uint64_t done = 0;
+        while (done < len) {
+            ssize_t n = pread(fd, guest_ptr(g + done), (size_t)(len - done), (off_t)(off + done));
+            if (n < 0) {
+                int e = errno;
+                ocerz_unmap(g, len);
+                return e;
+            }
+            if (n == 0)
+                break;
+            done += (uint64_t)n;
+        }
+        if (ocerz_protect(g, len, prot) != OCERZ_OK) {
+            ocerz_unmap(g, len);
+            return ENOMEM;
+        }
+        *out = g;
+        return 0;
     }
     if ((flags & DARWIN_MAP_SHARED) && (prot & PROT_WRITE))
         ocerz_jit_require_ordered(vm);
@@ -330,6 +372,92 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
         case 37:               /* kill(pid, sig): nothing to deliver to yet */
             ret_ok(cpu, 0);
             break;
+        case 344:              /* getdirentries64(fd, buf, nbytes, basep) */
+        case 196: {            /* getdirentries(fd, buf, nbytes, basep) -- 32-bit inode flavour */
+            int d_fd = (int)(int64_t)a[0];
+            uint64_t d_buf = a[1];
+            int d_nbytes = (int)(int64_t)a[2];
+            if (d_nbytes <= 0)
+                return ret_err(cpu, EINVAL), OCERZ_STEP_OK;
+            uint8_t *tmp = (uint8_t *)malloc(8192);
+            if (!tmp)
+                return ret_err(cpu, ENOMEM), OCERZ_STEP_OK;
+            long n = syscall(SYS_getdents64, d_fd, tmp, 8192);
+            if (n < 0) {
+                int e = errno;
+                free(tmp);
+                ret_err(cpu, e);
+                break;
+            }
+            /* Convert Linux dirent64 into Darwin's struct dirent: ino(8), seekoff(8),
+               reclen(2), namlen(2), type(1), name[1024].  Each Darwin entry fills a
+               whole fixed 1044 bytes (as Machlator's darwin_readdir does: d_reclen is
+               sizeof(DarwinDirent)); an entry that does not fit stops the batch. */
+            int written = 0;
+            for (long pos = 0; pos + 19 <= n; ) {
+                uint64_t ino;
+                int64_t off2;
+                uint16_t l_reclen;
+                uint8_t l_type;
+                memcpy(&ino, tmp + pos, 8);
+                memcpy(&off2, tmp + pos + 8, 8);
+                memcpy(&l_reclen, tmp + pos + 16, 2);
+                memcpy(&l_type, tmp + pos + 18, 1);
+                const char *nm = (const char *)(tmp + pos + 19);
+                size_t nlen = strnlen(nm, (size_t)(l_reclen > 19 ? l_reclen - 19 : 0));
+                if (written + 1044 > d_nbytes)
+                    break;
+                uint8_t e[1044];
+                memset(e, 0, sizeof e);
+                memcpy(e + 0, &ino, 8);
+                memcpy(e + 8, &off2, 8);
+                uint16_t reclen = 1044, namlen = (uint16_t)nlen;
+                memcpy(e + 16, &reclen, 2);
+                memcpy(e + 18, &namlen, 2);
+                e[20] = l_type;
+                memcpy(e + 21, nm, nlen > 1023 ? 1023 : nlen);
+                for (int k = 0; k < 1044; k++)
+                    ocerz_st(d_buf + (uint64_t)(written + k), 1, e[k]);
+                written += 1044;
+                pos += l_reclen;
+            }
+            if (a[3]) {
+                off_t o = lseek(d_fd, 0, SEEK_CUR);
+                if (o >= 0)
+                    ocerz_st(a[3], 8, (uint64_t)o);
+            }
+            free(tmp);
+            ret_ok(cpu, (uint64_t)written);
+            break;
+        }
+        case 136: {            /* mkdir(path, mode) */
+            const char *path = (const char *)guest_ptr(a[0]);
+            int r = (int)syscall(SYS_mkdirat, AT_FDCWD, path, (mode_t)a[1]);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 137: {            /* rmdir(path) */
+            const char *path = (const char *)guest_ptr(a[0]);
+            long r = syscall(SYS_unlinkat, AT_FDCWD, path, AT_REMOVEDIR);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 10: {             /* unlink(path) */
+            const char *path = (const char *)guest_ptr(a[0]);
+            long r = syscall(SYS_unlinkat, AT_FDCWD, path, 0);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 12: {             /* chdir(path) */
+            const char *path = (const char *)guest_ptr(a[0]);
+            int r = (int)syscall(SYS_chdir, path);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
         case 360:              /* bsdthread_create(func, funarg, stack, pth, flags) */
             return android_bsdthread_create(vm, cpu, a);
         case 366:              /* bsdthread_register(pthread_start, ...) */
