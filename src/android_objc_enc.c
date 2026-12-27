@@ -19,6 +19,7 @@
 #include "ocerz/objcbridge.h"
 
 #include <ctype.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct ObOut {
@@ -440,4 +441,238 @@ static int ob_notation(const char *encoding, char *out, size_t outlen, int *narg
 int ocerz_android_objc_notation(const char *encoding, char *out, size_t outlen, int *nargs)
 {
     return ob_notation(encoding, out, outlen, nargs, NULL, NULL, NULL);
+}
+
+/* ---- printf/NSString format string -> argument classes --------------------
+ * Lifted from objcbridge.c: turns a format string into one class character per
+ * variadic argument (i, u, l, L, d, p, ...).  The variadic bridge (android_objc.c) uses it to
+ * read the guest's variadic arguments according to what the format says. */
+int ocerz_objc_format_classes(const char *fmt, int dialect, char *out, size_t outlen,
+                              const char **why)
+{
+    const char *unused;
+    size_t n = 0;
+    char quote = 0;
+    int mode = 0;                 /* 1: sequential arguments, 2: positional */
+    char pos[OCERZ_OBJC_VARIADIC_MAX] = { 0 };
+    size_t npos = 0;
+
+    if (!why)
+        why = &unused;
+    *why = NULL;
+    if (!out || outlen == 0) {
+        *why = "no room for a single argument";
+        return -1;
+    }
+    out[0] = '\0';
+    if (!fmt)
+        return 0;
+
+#define OB_EMIT(c) do {                                                      \
+        if (n + 1 >= outlen) {                                               \
+            *why = "more variadic arguments than ocerz gathers";             \
+            return -1;                                                       \
+        }                                                                    \
+        out[n++] = (c);                                                      \
+        out[n] = '\0';                                                       \
+    } while (0)
+
+    if (dialect == OCERZ_OBJC_FMT_TYPES) {
+        const char *p = fmt;
+        while (*p) {
+            const char *q = ob_skip(p);
+            if (!q) {
+                *why = "a type list ocerz cannot parse";
+                return -1;
+            }
+            OB_EMIT('p');
+            p = ob_offset(q);
+        }
+        return (int)n;
+    }
+
+    for (const char *p = fmt; *p; p++) {
+        if (dialect == OCERZ_OBJC_FMT_PREDICATE) {
+            if (quote) {
+                if (*p == '\\' && p[1])
+                    p++;
+                else if (*p == quote)
+                    quote = 0;
+                continue;
+            }
+            if (*p == '\'' || *p == '"') {
+                quote = *p;
+                continue;
+            }
+        }
+        if (*p != '%')
+            continue;
+        p++;
+        if (*p == '%')
+            continue;
+        if (*p == '\0')
+            break;
+
+        /* %n$: the argument a conversion takes is the nth, and every conversion then names one (positional
+         * and sequential arguments do not mix, in C or in CoreFoundation's formats); the arguments are
+         * gathered in position order, which is the order the native formatter reads their slots in */
+        const char *d = p;
+        long at = 0;
+        while (isdigit((unsigned char)*d))
+            d++;
+        if (d > p && *d == '$') {
+            at = strtol(p, NULL, 10);
+            if (mode == 1 || at < 1 || (size_t)at >= outlen || at > (long)sizeof pos) {
+                *why = mode == 1 ? "positional and sequential arguments mixed" : "a positional argument out of range";
+                return -1;
+            }
+            mode = 2;
+            p = d + 1;
+        } else if (mode == 2) {
+            *why = "positional and sequential arguments mixed";
+            return -1;
+        } else {
+            mode = 1;
+        }
+        while (*p && strchr("-+ #0'", *p))
+            p++;
+        for (int part = 0; part < 2; part++) {   /* the width, then the precision after its '.' */
+            if (part == 1) {
+                if (*p != '.')
+                    break;
+                p++;
+            }
+            if (*p == '*') {
+                p++;
+                const char *q = p;
+                while (isdigit((unsigned char)*q))
+                    q++;
+                if (mode == 2) {
+                    long w = q > p && *q == '$' ? strtol(p, NULL, 10) : 0;
+                    if (w < 1 || (size_t)w >= outlen || w > (long)sizeof pos ||
+                        (pos[w - 1] && pos[w - 1] != 'i')) {
+                        *why = "a positional width or precision that is not an int of its own position";
+                        return -1;
+                    }
+                    pos[w - 1] = 'i';
+                    if ((size_t)w > npos)
+                        npos = (size_t)w;
+                    p = q + 1;
+                } else {
+                    if (q > p) {
+                        *why = "a positional width or precision (*n$) among sequential arguments";
+                        return -1;
+                    }
+                    OB_EMIT('i');
+                }
+            } else {
+                while (isdigit((unsigned char)*p))
+                    p++;
+            }
+        }
+
+        char len = 0;
+        if (p[0] == 'h' && p[1] == 'h') {
+            len = 'H';
+            p += 2;
+        } else if (*p == 'h') {
+            len = 'h';
+            p++;
+        } else if (p[0] == 'l' && p[1] == 'l') {
+            len = 'q';
+            p += 2;
+        } else if (*p == 'l') {
+            len = 'l';
+            p++;
+        } else if (*p == 'q' || *p == 'j' || *p == 'z' || *p == 't') {
+            len = 'q';
+            p++;
+        } else if (*p == 'L') {
+            len = 'L';
+            p++;
+        }
+
+        char cls;
+        switch (*p) {
+        case 'd':
+        case 'i':
+        case 'o':
+        case 'u':
+        case 'x':
+        case 'X':
+            cls = len == 'l' || len == 'q' ? 'l' : 'i';
+            break;
+        case 'D':
+        case 'O':
+        case 'U':
+            cls = dialect == OCERZ_OBJC_FMT_C || len == 'l' || len == 'q' ? 'l' : 'i';
+            break;
+        case 'c':
+        case 'C':
+            cls = 'i';
+            break;
+        case 's':
+        case 'S':
+            cls = 'p';
+            break;
+        case 'p':
+            cls = 'L';
+            break;
+        case 'e':
+        case 'E':
+        case 'f':
+        case 'F':
+        case 'g':
+        case 'G':
+        case 'a':
+        case 'A':
+            /* a long double is gathered as the host's, a double: what an Intel Mac prints for any value a double
+               holds, except that %La spells it in a double's hex digits rather than the x87 significand's */
+            cls = len == 'L' ? 'D' : 'd';
+            break;
+        case 'n':
+            cls = 'p';   /* the guest's int, short, char or long, written where it is: the address is the host's */
+            break;
+        case '@':
+            if (dialect == OCERZ_OBJC_FMT_C) {
+                *why = "%@, which a C format does not have";
+                return -1;
+            }
+            cls = 'p';
+            break;
+        case 'K':
+            if (dialect != OCERZ_OBJC_FMT_PREDICATE) {
+                *why = "%K, which only a predicate format has";
+                return -1;
+            }
+            cls = 'p';
+            break;
+        case '\0':
+            goto done;
+        default:
+            *why = "a conversion this format dialect does not have";
+            return -1;
+        }
+        if (mode == 2) {
+            if (pos[at - 1] && pos[at - 1] != cls) {
+                *why = "one positional argument converted as two different types";
+                return -1;
+            }
+            pos[at - 1] = cls;
+            if ((size_t)at > npos)
+                npos = (size_t)at;
+        } else {
+            OB_EMIT(cls);
+        }
+    }
+done:
+    for (size_t k = 0; mode == 2 && k < npos; k++) {
+        if (!pos[k]) {
+            *why = "a positional argument that no conversion takes";
+            return -1;
+        }
+        OB_EMIT(pos[k]);
+    }
+#undef OB_EMIT
+    return (int)n;
 }
