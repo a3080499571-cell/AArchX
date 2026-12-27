@@ -92,6 +92,7 @@ int ocerz_android_bind_imports(const char *path, int *unknown_out);
 int ocerz_android_objc_fix_selrefs(const char *path, uint64_t slide);
 int ocerz_android_load_dylibs(const char *main_path);
 int ocerz_android_objc_register(void);
+int ocerz_android_objc_register_classes(const char *path, uint64_t slide);
 
 /* Identity guest memory (guest_base == 0): the guest then sees the host's own addresses, which is
    what an Objective-C object of the host runtime needs (the guest dereferences its isa).  Chosen by
@@ -186,23 +187,28 @@ int ocerz_android_run(const char *path, int argc, char **argv, char **envp)
         if (nd > 0)
             fprintf(stderr, "ocerz: %d dylibs loaded from %s\n", nd, path);
     }
-    {
-        int on = ocerz_android_objc_register();
-        if (on >= 0)
-            fprintf(stderr, "ocerz: objc msgSend bridge entry %d\n", on);
-        int n = ocerz_android_objc_fix_selrefs(path, g_vm.image.slide);
-        if (n > 0)
-            fprintf(stderr, "ocerz: objc selrefs rewritten: %d\n", n);
-    }
-    if (ocerz_setup_stack(&g_vm, &g_vm.image, argc, argv, envp) != OCERZ_OK)
-        return -4;
-
+    /* Bind imports before the ObjC class registrar: a guest class's superclass
+       and metaclass slots in __objc_data are filled by the bind pass and must
+       already point at host class objects. */
     {
         int unknown = 0;
         int n = ocerz_android_bind_imports(path, &unknown);
         if (n > 0 || unknown > 0)
             fprintf(stderr, "ocerz: bound %d imports, %d unknown\n", n, unknown);
     }
+    {
+        int on = ocerz_android_objc_register();
+        if (on >= 0)
+            fprintf(stderr, "ocerz: objc msgSend bridge entry %d\n", on);
+        int nc = ocerz_android_objc_register_classes(path, g_vm.image.slide);
+        if (nc > 0)
+            fprintf(stderr, "ocerz: objc classes registered: %d\n", nc);
+        int n = ocerz_android_objc_fix_selrefs(path, g_vm.image.slide);
+        if (n > 0)
+            fprintf(stderr, "ocerz: objc selrefs rewritten: %d\n", n);
+    }
+    if (ocerz_setup_stack(&g_vm, &g_vm.image, argc, argv, envp) != OCERZ_OK)
+        return -4;
     g_vm.cpu.rip = g_vm.image.entry;
     return ocerz_vm_run(&g_vm);
 }
