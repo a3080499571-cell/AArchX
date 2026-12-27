@@ -42,6 +42,7 @@
 
 const void *ocerz_android_bridge_lookup_data(const char *name);
 int ocerz_android_bridge_lookup(const char *name);
+uint64_t ocerz_android_dylib_lookup(const char *name);
 
 /* One page of stubs: 16 bytes each, up to 256 of them. */
 static uint64_t g_stub_page;
@@ -192,7 +193,17 @@ int ocerz_android_bind_imports(const char *path, int *unknown_out)
                 continue;
             uint64_t slot = s->addr + (uint64_t)e * s->entry_size;
 
-            const void *data = ocerz_android_bridge_lookup_data(name);
+            /* A bundled dylib's export wins over the Android bridge: the image was linked
+           against that library, not against the runtime's shims. */
+        uint64_t dylib_sym = ocerz_android_dylib_lookup(name);
+        if (dylib_sym) {
+            if (!s->is_stub) {
+                ocerz_st(slot, 8, dylib_sym);
+                bound++;
+            }
+            continue;
+        }
+        const void *data = ocerz_android_bridge_lookup_data(name);
             if (data) {
                 if (!s->is_stub)
                     ocerz_st(slot, 8, (uint64_t)(uintptr_t)data);
