@@ -32,6 +32,8 @@
 #include "ocerz/mem.h"
 #include "ocerz/android_compat.h"
 #include "ocerz/loader.h"
+#include "ocerz/vm.h"
+#include "ocerz/jit.h"
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -51,6 +53,21 @@ uint64_t ocerz_android_dylib_lookup(const char *name);
 static uint64_t g_stub_page;
 static int g_stub_next;
 
+/* A second ocerz_android_run in the same process loads a new image into the
+   same arena and binds its imports through these stubs again.  After the first
+   run the JIT has translated code out of the stub page, and the core armed it
+   (W^X: a page translations were made from is read-only while the guest may
+   still be writing self-modifying code).  A host-side store into an armed page
+   faults; while a guest is running the fault handler unarms it, but during
+   bind_imports there is no guest frame to recover to.  Unarm the page first,
+   and after rewriting it drop any translation that was made from the old
+   bytes. */
+static void stub_page_writable(uint64_t page)
+{
+    uint64_t pages[64];
+    ocerz_mem_disarm_range(page, page + 0x1000, pages, 64);
+}
+
 static uint64_t stub_for(int entry_no)
 {
     if (!g_stub_page) {
@@ -62,6 +79,7 @@ static uint64_t stub_for(int entry_no)
     if (g_stub_next >= 256)
         return 0;
     int slot = g_stub_next++;
+    stub_page_writable(g_stub_page);
     uint8_t *p = (uint8_t *)ocerz_g2h(g_stub_page) + (size_t)slot * ANDROID_STUB_BYTES;
     memset(p, 0x90, ANDROID_STUB_BYTES);
     p[0] = 0xb8;                                  /* mov eax, imm32 */
@@ -484,6 +502,13 @@ int ocerz_android_tlv_register(const OcerzImage *img)
 
 int ocerz_android_bind_imports(const char *path, int *unknown_out)
 {
+    /* A new image rebinds from the first stub slot: the page is rewritten (the
+       entry numbers differ per image), so old translations of it are dropped. */
+    if (g_stub_page) {
+        g_stub_next = 0;
+        stub_page_writable(g_stub_page);
+        ocerz_jit_invalidate_range(ocerz_vm_process(), g_stub_page, 0x1000);
+    }
     int fd = open(path, O_RDONLY);
     if (fd < 0)
         return -1;
@@ -535,7 +560,14 @@ int ocerz_android_bind_imports(const char *path, int *unknown_out)
                  k++, so += sizeof(struct section_64)) {
                 struct section_64 s;
                 memcpy(&s, cmds + so, sizeof s);
-                if (strncmp(s.sectname, "__objc_data", sizeof s.sectname) == 0 &&
+                /* The classic bind stream is applied to the ranges the guest's
+                   own code reads as pointers without going through __got: the
+                   ObjC class data, and __const (C++ typeinfo objects begin with
+                   a vtable pointer that the bind stream fills with the vtable
+                   symbol's address + 16, i.e. slot 2; without it every C++
+                   catch fell back to comparing type names). */
+                if ((strncmp(s.sectname, "__objc_data", sizeof s.sectname) == 0 ||
+                     strncmp(s.sectname, "__const", sizeof s.sectname) == 0) &&
                     nobjc_data < (int)(sizeof objc_data / sizeof objc_data[0])) {
                     objc_data[nobjc_data].start = s.addr;
                     objc_data[nobjc_data].end = s.addr + s.size;

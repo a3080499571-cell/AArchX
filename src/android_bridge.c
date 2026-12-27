@@ -438,6 +438,13 @@ static int exc_register(const char *name, int kind)
    against __ZTIi and friends, and a catch (int) compares the thrown type_info
    with it by name.  Layout (as libc++abi): vtable pointer, then the
    null-terminated name string, both addressed by guest pointers. */
+/* The three Itanium type_info vtables this file needs to tell apart.  A
+   typeinfo object's first word points at its vtable's slot 2 (the vtable
+   symbol's address + 16).  __si_class_type_info carries a pointer to its base
+   typeinfo right after the name (word 2); __vmi_class_type_info carries a count
+   and base list there; plain __class_type_info is the leaf. */
+static uint64_t g_tv_class, g_tv_si;
+
 static void exc_register_typeinfo(const char *sym, const char *name, size_t len)
 {
     static uint64_t g_tvtable[2];   /* only its address matters to the guest */
@@ -480,6 +487,8 @@ static void exc_register_fundamentals(void)
     };
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
         ocerz_android_bridge_register_data(names[i], &g_vtable[i]);
+    g_tv_class = (uint64_t)(uintptr_t)&g_vtable[0];
+    g_tv_si = (uint64_t)(uintptr_t)&g_vtable[1];
     /* Objective-C: @catch (id) refers to _OBJC_EHTYPE_id: {vtable, name, cls} */
     static uint64_t g_ehtype_id[3];
     g_ehtype_id[1] = (uint64_t)(uintptr_t)"id";
@@ -943,12 +952,49 @@ static const char *tinfo_name(uint64_t ti)
 }
 
 /* Does a catch clause with type_info `catch_ti` catch a thrown type `thrown_ti`? */
+/* The base typeinfo of a __si_class_type_info, or 0 when `ti` is not one.  A
+   typeinfo object starts with a vtable pointer; the guest's own typeinfo
+   objects point at our registered vtable slot (or at a slot copied from it),
+   so the first word is compared against the two addresses we registered.  A
+   typeinfo the guest built from a dylib's vtable (a different address) falls
+   back to the name comparison below. */
+static uint64_t tinfo_base(uint64_t ti)
+{
+    if (!ti || !ocerz_addr_readable(ti))
+        return 0;
+    uint64_t vt = ocerz_ld(ti, 8);
+    /* an object's vptr is the vtable's slot 2: the symbol address + 16 */
+    int is_si = (vt == g_tv_si + 16) || (vt == g_tv_si);
+    int is_class = (vt == g_tv_class + 16) || (vt == g_tv_class);
+    if (getenv("OCERZ_EXCLOG"))
+        fprintf(stderr, "ocerz: exc: tinfo %#llx vt=%#llx g_tv_si=%#llx g_tv_class=%#llx is_si=%d is_class=%d\n",
+                (unsigned long long)ti, (unsigned long long)vt, (unsigned long long)g_tv_si,
+                (unsigned long long)g_tv_class, is_si, is_class);
+    if (!is_si)
+        return 0;
+    uint64_t base = ocerz_ld(ti + 16, 8);
+    return (base && ocerz_addr_readable(base)) ? base : 0;
+}
+
+/* Does a catch clause with type_info `catch_ti` catch a thrown type `thrown_ti`?
+   The same object, or the thrown class has `catch_ti` as a base: walk the
+   __si_class_type_info base chain (one level per class in the Itanium ABI).
+   The name comparison keeps the old behaviour for typeinfo objects whose
+   vtable is not one of ours (built in a bundled dylib). */
 static int catch_matches(uint64_t catch_ti, uint64_t thrown_ti)
 {
     if (!catch_ti || !thrown_ti)
         return 0;
     if (catch_ti == thrown_ti)
         return 1;
+    for (uint64_t t = thrown_ti, depth = 0; t && depth < 64; depth++) {
+        if (t == catch_ti)
+            return 1;
+        uint64_t b = tinfo_base(t);
+        if (!b)
+            break;
+        t = b;
+    }
     const char *a = tinfo_name(catch_ti), *b = tinfo_name(thrown_ti);
     if (getenv("OCERZ_EXCLOG"))
         fprintf(stderr, "ocerz: exc: match catch_ti=%#llx(%s) vs thrown=%#llx(%s)\n",

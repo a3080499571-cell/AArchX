@@ -3,6 +3,7 @@
  * exc2: a destructor runs in a cleanup landing pad during unwinding (exit 5).
  * exc3: catch type mismatch (A then B), rethrow, catch (...) = exit 30.
  * exc_objc: objc_exception_throw(0x1234) caught by @catch (id) = exit 0x34.
+ * exc5: throw Derived, caught as its base (Base) via __si_class_type_info = 6.
  *
  * Each image runs in its own child process (fork before the run): the runtime
  * takes a process for one image -- its memory arena and the translation cache
@@ -38,6 +39,7 @@ int main(int argc, char **argv) {
     const char *dir = argc > 2 ? argv[2] : "/tmp/exc";
     struct { const char *name; int want; } t[] = {
         { "exc", 7 }, { "exc2", 5 }, { "exc3", 30 }, { "exc_objc", 0x34 },
+        { "exc5", 6 },
     };
     if (load_so(so) != 0)
         return 1;
