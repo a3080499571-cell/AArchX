@@ -28,6 +28,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/select.h>
 #include <netinet/in.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -851,6 +852,37 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
                 r = syscall(SYS_fcntl, (int)(int64_t)a[0], cmd, a[2]);
             }
             if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, (uint64_t)r);
+            break;
+        }
+        case 93: {             /* select(nfds, readfds, writefds, exceptfds, timeout) -- Darwin fd_set is 32-bit words */
+            int nfds = (int)a[0];
+            if (nfds < 0 || nfds > 1024) { ret_err(cpu, EINVAL); break; }
+            /* Darwin's fd_set is 32-bit words (128 bytes = 1024 bits) and
+               Linux's is 64-bit words (same 128 bytes): bit i is byte i/8,
+               bit i%8 in both, so the words copy straight across. */
+            unsigned char rb[128], wb[128], eb[128];
+            memset(rb, 0, sizeof rb); memset(wb, 0, sizeof wb); memset(eb, 0, sizeof eb);
+            for (int i = 0; i < 128; i++) {
+                if (a[1]) rb[i] = (unsigned char)ocerz_ld(a[1] + (uint64_t)i, 1);
+                if (a[2]) wb[i] = (unsigned char)ocerz_ld(a[2] + (uint64_t)i, 1);
+                if (a[3]) eb[i] = (unsigned char)ocerz_ld(a[3] + (uint64_t)i, 1);
+            }
+            fd_set rs, ws, es;
+            memcpy(&rs, rb, sizeof rs);
+            memcpy(&ws, wb, sizeof ws);
+            memcpy(&es, eb, sizeof es);
+            struct timeval tv, *tvp = NULL;
+            if (a[4]) {
+                tv.tv_sec = (time_t)ocerz_ld(a[4], 8);
+                tv.tv_usec = (suseconds_t)ocerz_ld(a[4] + 8, 8);
+                tvp = &tv;
+            }
+            int r = select(nfds, a[1] ? &rs : NULL, a[2] ? &ws : NULL, a[3] ? &es : NULL, tvp);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            if (a[1]) { memcpy(rb, &rs, sizeof rb); for (int i = 0; i < 128; i++) ocerz_st(a[1] + (uint64_t)i, 1, rb[i]); }
+            if (a[2]) { memcpy(wb, &ws, sizeof wb); for (int i = 0; i < 128; i++) ocerz_st(a[2] + (uint64_t)i, 1, wb[i]); }
+            if (a[3]) { memcpy(eb, &es, sizeof eb); for (int i = 0; i < 128; i++) ocerz_st(a[3] + (uint64_t)i, 1, eb[i]); }
             ret_ok(cpu, (uint64_t)r);
             break;
         }
