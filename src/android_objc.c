@@ -69,6 +69,7 @@ struct android_objc_host {
     void (*objc_registerClassPair)(void *);
     int (*class_addMethod)(void *, void *, void *, const char *);
     int (*class_addIvar)(void *, const char *, size_t, uint8_t, const char *);
+    void *(*class_getSuperclass)(void *);
 };
 static struct android_objc_host g_host;
 static int g_host_ready;
@@ -91,6 +92,7 @@ static int host_ready(void)
     g_host.objc_registerClassPair = find_host("_objc_registerClassPair");
     g_host.class_addMethod = find_host("_class_addMethod");
     g_host.class_addIvar = find_host("_class_addIvar");
+    g_host.class_getSuperclass = find_host("_class_getSuperclass");
     g_host_ready = g_host.object_getClass && g_host.class_getInstanceMethod &&
                    g_host.method_getTypeEncoding;
     return g_host_ready;
@@ -107,12 +109,9 @@ static int class_registration_ready(void)
 /* The ABI signature of the method `sel` of the object `recv`, as a notation in
    `notation`.  Returns 0 on success, -1 when the method or its encoding is not
    available (the caller then falls back to a generic signature). */
-static int message_signature(void *recv, void *sel, char *notation, int cap)
+static int signature_for_class(void *cls, void *sel, char *notation, int cap)
 {
-    if (!host_ready() || !recv || !sel)
-        return -1;
-    void *cls = g_host.object_getClass(recv);
-    if (!cls)
+    if (!host_ready() || !cls || !sel)
         return -1;
     void *m = g_host.class_getInstanceMethod(cls, sel);
     if (!m)
@@ -123,6 +122,13 @@ static int message_signature(void *recv, void *sel, char *notation, int cap)
     return ocerz_android_objc_notation(types, notation, (size_t)cap, NULL) == 0 ? 0 : -1;
 }
 
+static int message_signature(void *recv, void *sel, char *notation, int cap)
+{
+    if (!host_ready() || !recv || !sel)
+        return -1;
+    return signature_for_class(g_host.object_getClass(recv), sel, notation, cap);
+}
+
 /* The ABI engine (src/abi.c): run a native function under a signature, reading
    the arguments from the guest's registers. */
 int ocerz_abi_perform(const OcerzAbiSig *sig, const void *fn, OcerzCPU *cpu);
@@ -130,34 +136,99 @@ int ocerz_abi_perform(const OcerzAbiSig *sig, const void *fn, OcerzCPU *cpu);
 /* Send a message: `cpu` has rdi = receiver, rsi = selector, the rest are the
    method's own arguments.  Returns OCERZ_STEP_OK, or EUNSUP when the host
    runtime's reflection functions were not registered (no ObjC in this build). */
-int ocerz_android_objc_msgsend(OcerzCPU *cpu)
+/* Fast forwarding: ask the receiver for another object to handle `sel`.  The
+   host runtime may answer nil (or not implement the selector); then the caller
+   falls back to its generic signature. */
+static uint64_t send_forwarding_target(void *recv, void *sel, OcerzCPU *cpu)
+{
+    if (!g_host.sel_registerName)
+        return 0;
+    void *fsel = g_host.sel_registerName("forwardingTargetForSelector:");
+    if (!fsel)
+        return 0;
+    void *cls = g_host.object_getClass(recv);
+    if (!cls || !g_host.class_getInstanceMethod(cls, fsel))
+        return 0;
+    void *fn = find_host("_objc_msgSend");
+    OcerzAbiSig sig;
+    if (!fn || ocerz_abi_parse("p(ppp)", &sig) != 0)
+        return 0;
+    OcerzCPU tmp = *cpu;
+    tmp.gpr[OCERZ_RDI] = (uint64_t)(uintptr_t)recv;
+    tmp.gpr[OCERZ_RSI] = (uint64_t)(uintptr_t)fsel;
+    tmp.gpr[OCERZ_RDX] = (uint64_t)(uintptr_t)sel;
+    uint64_t saved_rip = tmp.rip, saved_rsp = tmp.gpr[OCERZ_RSP];
+    if (ocerz_abi_perform(&sig, fn, &tmp) != OCERZ_STEP_OK)
+        return 0;
+    tmp.rip = saved_rip;
+    tmp.gpr[OCERZ_RSP] = saved_rsp;
+    return tmp.gpr[OCERZ_RAX];
+}
+
+int ocerz_android_objc_msgsend_kind(OcerzCPU *cpu, int kind)
 {
     if (!host_ready())
         return OCERZ_EUNSUP;
 
-    uint64_t recv = cpu->gpr[OCERZ_RDI];
-    uint64_t sel = cpu->gpr[OCERZ_RSI];
+    int is_super = kind == 2 || kind == 3;
+    int is_stret = kind == 4;
+    uint64_t recv = is_stret ? cpu->gpr[OCERZ_RSI] : cpu->gpr[OCERZ_RDI];
+    uint64_t sel = is_stret ? cpu->gpr[OCERZ_RDX] : cpu->gpr[OCERZ_RSI];
     if (!recv)
         return OCERZ_STEP_OK;      /* nil receiver: objc_msgSend returns 0 */
 
     char notation[OCERZ_OBJC_NOTATION_MAX];
     OcerzAbiSig sig;
     int have = 0;
-    if (recv && sel && message_signature((void *)(uintptr_t)recv, (void *)(uintptr_t)sel,
-                                         notation, (int)sizeof notation) == 0)
+    if (is_super) {
+        uint64_t sup = cpu->gpr[OCERZ_RDI];
+        if (!sup || !ocerz_addr_readable(sup + 16))
+            return OCERZ_EUNSUP;
+        uint64_t receiver = ocerz_ld(sup, 8);
+        uint64_t start_cls = ocerz_ld(sup + 8, 8);
+        if (!receiver || !start_cls)
+            return OCERZ_STEP_OK;
+        void *cls = (void *)(uintptr_t)start_cls;
+        if (kind == 3) {
+            if (!g_host.class_getSuperclass)
+                return OCERZ_EUNSUP;
+            cls = g_host.class_getSuperclass(cls);
+        }
+        if (cls && sel && signature_for_class(cls, (void *)(uintptr_t)sel, notation,
+                                              (int)sizeof notation) == 0)
+            have = ocerz_abi_parse(notation, &sig) == 0;
+    } else if (recv && sel &&
+               message_signature((void *)(uintptr_t)recv, (void *)(uintptr_t)sel,
+                                 notation, (int)sizeof notation) == 0) {
         have = ocerz_abi_parse(notation, &sig) == 0;
+    }
+
+    if (!have && kind == 1 && recv && sel) {
+        uint64_t target = send_forwarding_target((void *)(uintptr_t)recv,
+                                                 (void *)(uintptr_t)sel, cpu);
+        if (target) {
+            recv = target;
+            cpu->gpr[OCERZ_RDI] = target;
+            if (message_signature((void *)(uintptr_t)recv, (void *)(uintptr_t)sel,
+                                  notation, (int)sizeof notation) == 0)
+                have = ocerz_abi_parse(notation, &sig) == 0;
+        }
+    }
 
     if (!have) {
         /* No signature: call the host objc_msgSend under the generic signature
            (6 integer arguments, the result in rax).  Correct for the integer
            methods; a floating-point or structure-returning method needs its
            real encoding, which is what the path above is for. */
+        if (is_stret)
+            return OCERZ_EUNSUP;
         const char *gen = "l(LLLLLL)";
         if (ocerz_abi_parse(gen, &sig) != 0)
             return OCERZ_EUNSUP;
     }
 
-    void *fn = find_host("_objc_msgSend");
+    void *fn = find_host(kind == 2 ? "_objc_msgSendSuper" :
+                         kind == 3 ? "_objc_msgSendSuper2" : "_objc_msgSend");
     if (!fn)
         return OCERZ_EUNSUP;
 
@@ -169,10 +240,16 @@ int ocerz_android_objc_msgsend(OcerzCPU *cpu)
     return rc;
 }
 
+int ocerz_android_objc_msgsend(OcerzCPU *cpu)
+{
+    return ocerz_android_objc_msgsend_kind(cpu, 1);
+}
+
 /* Register the Objective-C message bridge entry (the guest's objc_msgSend) in the bridge table, so an
    import of _objc_msgSend binds to it.  Called by ocerz_android_run when the host runtime has its
    reflection functions (the caller registered them on the bridge).  Returns the entry number or -1. */
 int ocerz_android_bridge_register_msgsend(const char *name);
+int ocerz_android_bridge_register_objc(const char *name, int kind);
 
 int ocerz_android_objc_register(void)
 {
@@ -182,7 +259,11 @@ int ocerz_android_objc_register(void)
        (its symbol table is registered in full before a run), this upgrades that entry into the
        dynamic one.  Returning early on the lookup was a bug: the guest kept the generic
        signature and ObjC messages with arguments or a float result came out wrong. */
-    return ocerz_android_bridge_register_msgsend("_objc_msgSend");
+    int n = ocerz_android_bridge_register_objc("_objc_msgSend", 1);
+    ocerz_android_bridge_register_objc("_objc_msgSendSuper", 2);
+    ocerz_android_bridge_register_objc("_objc_msgSendSuper2", 3);
+    ocerz_android_bridge_register_objc("_objc_msgSend_stret", 4);
+    return n;
 }
 
 /* Rewrite the __objc_selrefs of the image at `path` to the host runtime's
