@@ -29,13 +29,14 @@ fail:
     syscall
     hlt
 
+    # Darwin struct sockaddr_in: sin_len(1) sin_family(1) sin_port(2, big-endian)
+    # sin_addr(4) sin_zero(8).  The port is at offset 2, NOT 4 (a stray .short here
+    # put it at 4 and the address at 4 too -- the connect then went to 31.193.127.0:0).
     .data
-    .balign 1
-sa: .byte 16                 # darwin sin_len
+    .balign 4
+sa: .byte 16                 # sin_len
     .byte 2                  # AF_INET
-    .short 0                 # sin_port  (filled in below via .short literal)
-portoff: .short 0xC11F       # 0x1FC1 = 8129 big-endian port (patched by the driver)
-    .long 0x0100007F         # 127.0.0.1
-    .long 0
-    .long 0
-    .long 0
+    .short 0xC11F            # sin_port = 8129 (big-endian)
+    .long 0x0100007F         # sin_addr = 127.0.0.1
+    .long 0                  # sin_zero
+    .long 0                  # sin_zero
