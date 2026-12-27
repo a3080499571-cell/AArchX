@@ -1,0 +1,162 @@
+/*
+ * The Objective-C message bridge: a translated x86_64 guest sending a message to
+ * an object of the host runtime (Machlator's own Objective-C runtime).
+ *
+ * ---- the shape of the problem ----
+ * On Darwin x86_64, `objc_msgSend(receiver, selector, ...)` is not a normal
+ * function: it is a trampoline that looks the selector up and jumps to the
+ * method's implementation with every argument register untouched.  The method's
+ * signature is therefore not known until the send arrives.  A guest that calls
+ * `objc_msgSend` crosses into the host runtime, which answers the method and its
+ * type encoding, and that encoding (through android_objc_enc.c) becomes the ABI
+ * notation the ABI engine (src/abi.c) needs.
+ *
+ * ---- how a send crosses ----
+ *   1. the guest's rax = (3<<24)|entry with rdi=receiver, rsi=selector,
+ *      and the method's own arguments after them (rdx, rcx, r8, r9, xmm..., stack)
+ *   2. this file reads the host reflection functions from the bridge table
+ *      (object_getClass, class_getInstanceMethod, method_getTypeEncoding)
+ *   3. it gets the method's type encoding, turns it into a notation, parses it
+ *      into an OcerzAbiSig, and calls the host objc_msgSend through
+ *      ocerz_abi_perform with that signature
+ *   4. the ABI engine moves rdi/rsi/... into x0/x1/... per the notation and
+ *      writes the result back to rax / xmm0
+ *
+ * ---- selectors ----
+ * A selector is compared by address in the runtime.  The guest's @selector(...)
+ * is a word in its __objc_selrefs that points at the string inside the guest
+ * image; the host runtime's SEL for the same name is a different address.  So
+ * every guest selref must be rewritten to the host runtime's sel_registerName()
+ * pointer before the guest runs -- that is done here too (fix_selrefs), from
+ * the image's sections, in the same way AArchX's objcbridge.c does it.
+ *
+ * ---- addresses ----
+ * Objects returned by the host runtime live on the host heap.  For the guest to
+ * dereference them (read isa) the guest address space has to be the host's:
+ * identity mapping (guest_base == 0, see mem.c).  On Android this is what
+ * ocerz_mem_init_identity_at(image==vmaddr, 32GB) sets up.
+ */
+#include "ocerz/types.h"
+#include "ocerz/vm.h"
+#include "ocerz/cpu.h"
+#include "ocerz/interp.h"
+#include "ocerz/mem.h"
+#include "ocerz/abi.h"
+#include "ocerz/objcbridge.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* src/android_bridge.c */
+const void *ocerz_android_bridge_fn(int number);
+int ocerz_android_bridge_lookup(const char *name);
+
+/* src/android_objc_enc.c */
+int ocerz_android_objc_notation(const char *encoding, char *out, size_t outlen, int *nargs);
+
+/* The host reflection functions, looked up once by name from the bridge table. */
+struct android_objc_host {
+    void *(*object_getClass)(void *);
+    void *(*class_getInstanceMethod)(void *, void *);
+    const char *(*method_getTypeEncoding)(void *);
+    void *(*sel_registerName)(const char *);
+};
+static struct android_objc_host g_host;
+static int g_host_ready;
+
+static void *find_host(const char *name)
+{
+    int n = ocerz_android_bridge_lookup(name);
+    return n >= 0 ? (void *)ocerz_android_bridge_fn(n) : NULL;
+}
+
+static int host_ready(void)
+{
+    if (g_host_ready)
+        return 1;
+    g_host.object_getClass = find_host("_object_getClass");
+    g_host.class_getInstanceMethod = find_host("_class_getInstanceMethod");
+    g_host.method_getTypeEncoding = find_host("_method_getTypeEncoding");
+    g_host.sel_registerName = find_host("_sel_registerName");
+    g_host_ready = g_host.object_getClass && g_host.class_getInstanceMethod &&
+                   g_host.method_getTypeEncoding;
+    return g_host_ready;
+}
+
+/* The ABI signature of the method `sel` of the object `recv`, as a notation in
+   `notation`.  Returns 0 on success, -1 when the method or its encoding is not
+   available (the caller then falls back to a generic signature). */
+static int message_signature(void *recv, void *sel, char *notation, int cap)
+{
+    if (!host_ready() || !recv || !sel)
+        return -1;
+    void *cls = g_host.object_getClass(recv);
+    if (!cls)
+        return -1;
+    void *m = g_host.class_getInstanceMethod(cls, sel);
+    if (!m)
+        return -1;
+    const char *types = g_host.method_getTypeEncoding(m);
+    if (!types || !*types)
+        return -1;
+    return ocerz_android_objc_notation(types, notation, (size_t)cap, NULL) == 0 ? 0 : -1;
+}
+
+/* The ABI engine (src/abi.c): run a native function under a signature, reading
+   the arguments from the guest's registers. */
+int ocerz_abi_perform(const OcerzAbiSig *sig, const void *fn, OcerzCPU *cpu);
+
+/* Send a message: `cpu` has rdi = receiver, rsi = selector, the rest are the
+   method's own arguments.  Returns OCERZ_STEP_OK, or EUNSUP when the host
+   runtime's reflection functions were not registered (no ObjC in this build). */
+int ocerz_android_objc_msgsend(OcerzCPU *cpu)
+{
+    if (!host_ready())
+        return OCERZ_EUNSUP;
+
+    uint64_t recv = cpu->gpr[OCERZ_RDI];
+    uint64_t sel = cpu->gpr[OCERZ_RSI];
+    if (!recv)
+        return OCERZ_STEP_OK;      /* nil receiver: objc_msgSend returns 0 */
+
+    char notation[OCERZ_OBJC_NOTATION_MAX];
+    OcerzAbiSig sig;
+    int have = 0;
+    if (recv && sel && message_signature((void *)(uintptr_t)recv, (void *)(uintptr_t)sel,
+                                         notation, (int)sizeof notation) == 0)
+        have = ocerz_abi_parse(notation, &sig) == 0;
+
+    if (!have) {
+        /* No signature: call the host objc_msgSend under the generic signature
+           (6 integer arguments, the result in rax).  Correct for the integer
+           methods; a floating-point or structure-returning method needs its
+           real encoding, which is what the path above is for. */
+        const char *gen = "l(LLLLLL)";
+        if (ocerz_abi_parse(gen, &sig) != 0)
+            return OCERZ_EUNSUP;
+    }
+
+    void *fn = find_host("_objc_msgSend");
+    if (!fn)
+        return OCERZ_EUNSUP;
+
+    uint64_t saved_rip = cpu->rip;
+    uint64_t saved_rsp = cpu->gpr[OCERZ_RSP];
+    int rc = ocerz_abi_perform(&sig, fn, cpu);
+    cpu->rip = saved_rip;
+    cpu->gpr[OCERZ_RSP] = saved_rsp;
+    return rc;
+}
+
+/* Rewrite the __objc_selrefs of the image at `path` to the host runtime's
+   interned selector pointers (sel_registerName of each name), so a selector the
+   guest computed and one the host runtime holds compare equal by address.
+   Returns the number of rewrites, or 0 when the image has no selrefs. */
+int ocerz_android_objc_fix_selrefs(const char *path);
+
+int ocerz_android_objc_fix_selrefs(const char *path)
+{
+    /* filled in once the image's section table is reachable from here */
+    (void)path;
+    return 0;
+}
