@@ -40,6 +40,8 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_cls tests/android/test_objc_cls.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_order tests/android/test_objc_order.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_mmap tests/android/test_mmap.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_io tests/android/test_io.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_ptr2 tests/android/test_ptr2.c -ldl
 
       - name: Inspect the shared library
         run: |
@@ -71,6 +73,8 @@ jobs:
             out/test_objc_cls
             out/test_objc_order
             out/test_mmap
+            out/test_io
+            out/test_ptr2
             tests/android/data/x86_add3
             tests/android/data/x86_hello
             tests/android/data/x86_thr
@@ -80,6 +84,8 @@ jobs:
             tests/android/data/x86_objc
             tests/android/data/x86_objc_cls
             tests/android/data/x86_mmap
+            tests/android/data/x86_io
+            tests/android/data/x86_ptrtest
 
   linux-arm-run:
     runs-on: ubuntu-24.04-arm
@@ -160,3 +166,11 @@ jobs:
           "$OUT/test_mmap" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_mmap" | tee mmap.txt
           grep -q "exit 90" mmap.txt
           echo "MMAP OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_io" tests/android/test_io.c -ldl
+          "$OUT/test_io" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_io" | tee io.txt
+          grep -q "exit 2" io.txt
+          echo "IO OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_ptr2" tests/android/test_ptr2.c -ldl
+          "$OUT/test_ptr2" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_ptrtest" | tee ptr2.txt
+          grep -q "saw 'hi'" ptr2.txt
+          echo "PTR OK"
