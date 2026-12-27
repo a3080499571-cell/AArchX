@@ -150,6 +150,6 @@ jobs:
           grep -q "exit code 8" objc_cls.txt
           echo "OBJC CLS OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_objc_order" tests/android/test_objc_order.c -ldl
-          "$OUT/test_objc_order" "$PWD/tests/android/data/x86_objc" | tee objc_order.txt
+          "$OUT/test_objc_order" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_objc" | tee objc_order.txt
           grep -q "exit code 14" objc_order.txt
           echo "OBJC ORDER OK"
