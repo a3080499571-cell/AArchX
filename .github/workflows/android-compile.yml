@@ -34,6 +34,7 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/run_thr tests/android/run_thr.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_bridge tests/android/test_bridge.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_imports tests/android/test_imports.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_bulk tests/android/test_bulk.c -ldl
 
       - name: Inspect the shared library
         run: |
@@ -59,6 +60,7 @@ jobs:
             out/run_thr
             out/test_bridge
             out/test_imports
+            out/test_bulk
             tests/android/data/x86_add3
             tests/android/data/x86_hello
             tests/android/data/x86_thr
@@ -120,3 +122,8 @@ jobs:
           "$OUT/test_imports" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_imp" | tee imports.txt
           grep -q "exit code 5" imports.txt
           echo "IMPORTS OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_bulk" tests/android/test_bulk.c -ldl
+          "$OUT/test_bulk" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_imp" | tee bulk.txt
+          grep -q "bulk: ok=500" bulk.txt
+          grep -q "exit code 5" bulk.txt
+          echo "BULK OK"
