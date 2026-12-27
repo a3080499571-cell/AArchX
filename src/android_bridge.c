@@ -34,7 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define ANDROID_BRIDGE_MAX 64
+#define ANDROID_BRIDGE_MAX 4096
 
 struct android_bridge_entry {
     const void *fn;
@@ -44,8 +44,28 @@ struct android_bridge_entry {
     int have_sig;
 };
 
-static struct android_bridge_entry g_entries[ANDROID_BRIDGE_MAX];
+static struct android_bridge_entry *g_entries;
 static int g_entries_n;
+static int g_entries_cap;
+
+/* Grow the table when it is full, so a caller can register a whole symbol table
+   (Machlator registers several hundred Darwin shims) without knowing a limit. */
+static int entries_reserve(void)
+{
+    if (g_entries_n < g_entries_cap)
+        return 0;
+    int cap = g_entries_cap ? g_entries_cap * 2 : 64;
+    if (cap > ANDROID_BRIDGE_MAX)
+        cap = ANDROID_BRIDGE_MAX;
+    if (g_entries_n >= cap)
+        return -1;
+    struct android_bridge_entry *n = (struct android_bridge_entry *)realloc(g_entries, (size_t)cap * sizeof *n);
+    if (!n)
+        return -1;
+    g_entries = n;
+    g_entries_cap = cap;
+    return 0;
+}
 
 /* Register a native function under `notation` (abi.c's signature language:
    i(i) for int f(int), p(pp) for memcpy, d(d) for sin, ...).  Returns the
@@ -61,7 +81,7 @@ int ocerz_android_bridge_register(const void *fn, const char *notation)
 /* Same, under the name a Mach-O import of the guest uses: `_write` for write. */
 int ocerz_android_bridge_register_named(const char *name, const void *fn, const char *notation)
 {
-    if (!fn || !notation || g_entries_n >= ANDROID_BRIDGE_MAX)
+    if (!fn || !notation || entries_reserve() != 0)
         return -1;
     struct android_bridge_entry *e = &g_entries[g_entries_n];
     if (ocerz_abi_parse(notation, &e->sig) != 0)
