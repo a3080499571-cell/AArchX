@@ -9,16 +9,25 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int run_one(const char *so, const char *img)
+static int (*g_run)(const char*, int, char**, char**);
+
+/* The library is opened once and never closed: by the time the last image has
+ * run, its background translation-cache threads may still hold code from it,
+ * and dlclose would unload that code under them (a crash inside the loader on
+ * the next open).  The real host keeps it loaded for the life of the app. */
+static int load_so(const char *so)
 {
     setenv("OCERZ_JIT_CODE_KB", "65536", 1);
     void *h = dlopen(so, RTLD_NOW | RTLD_LOCAL);
     if (!h) { printf("dlopen FAIL: %s\n", dlerror()); return -1; }
-    int (*run)(const char*, int, char**, char**) = dlsym(h, "ocerz_android_run");
+    g_run = (int (*)(const char*, int, char**, char**))dlsym(h, "ocerz_android_run");
+    return g_run ? 0 : -1;
+}
+
+static int run_one(const char *img)
+{
     char *av[] = { (char*)img, NULL }; char *ev[] = { NULL };
-    int rc = run(img, 1, av, ev);
-    dlclose(h);
-    return rc;
+    return g_run(img, 1, av, ev);
 }
 
 int main(int argc, char **argv) {
@@ -27,11 +36,13 @@ int main(int argc, char **argv) {
     struct { const char *name; int want; } t[] = {
         { "exc", 7 }, { "exc2", 5 }, { "exc3", 30 }, { "exc_objc", 0x34 },
     };
+    if (load_so(so) != 0)
+        return 1;
     int fail = 0;
     for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
         char p[1024];
         snprintf(p, sizeof p, "%s/x86_%s", dir, t[i].name);
-        int rc = run_one(so, p);
+        int rc = run_one(p);
         printf("[%s] exit %d want %d\n", t[i].name, rc, t[i].want);
         if (rc != t[i].want) fail = 1;
     }
