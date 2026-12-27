@@ -42,6 +42,7 @@ struct android_bridge_entry {
     char *name;          /* the symbol name a guest import binds to, or NULL */
     OcerzAbiSig sig;
     int have_sig;
+    int is_msgsend;      /* the Objective-C message bridge: signature comes from the method */
 };
 
 static struct android_bridge_entry *g_entries;
@@ -93,6 +94,20 @@ int ocerz_android_bridge_register_named(const char *name, const void *fn, const 
     return g_entries_n++;
 }
 
+/* The Objective-C message bridge entry: the guest's objc_msgSend.  Its signature is not fixed -- it is read
+   from the method the send reaches (android_objc.c) -- so the entry is flagged and ocerz_android_bridge_call
+   sends it there instead of calling the ABI engine with a stored signature. */
+int ocerz_android_bridge_register_msgsend(const char *name)
+{
+    if (entries_reserve() != 0)
+        return -1;
+    struct android_bridge_entry *e = &g_entries[g_entries_n];
+    memset(e, 0, sizeof *e);
+    e->name = name ? strdup(name) : NULL;
+    e->is_msgsend = 1;
+    return g_entries_n++;
+}
+
 /* The entry number registered under `name`, or -1. */
 int ocerz_android_bridge_lookup(const char *name)
 {
@@ -109,14 +124,28 @@ int ocerz_android_bridge_count(void)
     return g_entries_n;
 }
 
+/* The host function behind entry `number`, or NULL.  The Objective-C bridge
+   (src/android_objc.c) looks the runtime's own reflection functions up here
+   instead of catching them as guest symbols. */
+const void *ocerz_android_bridge_fn(int number)
+{
+    if (number < 0 || number >= g_entries_n || !g_entries[number].fn)
+        return NULL;
+    return g_entries[number].fn;
+}
+
 /* Forward declared: the ABI engine in src/abi.c does the register walk. */
 int ocerz_abi_perform(const OcerzAbiSig *sig, const void *fn, OcerzCPU *cpu);
+
+int ocerz_android_objc_msgsend(OcerzCPU *cpu);
 
 int ocerz_android_bridge_call(int number, OcerzCPU *cpu)
 {
     if (number < 0 || number >= g_entries_n)
         return OCERZ_EUNSUP;
     struct android_bridge_entry *e = &g_entries[number];
+    if (e->is_msgsend)
+        return ocerz_android_objc_msgsend(cpu);
     if (!e->have_sig || !e->fn)
         return OCERZ_EUNSUP;
 
