@@ -141,6 +141,7 @@ jobs:
             tests/android/data/x86_vararg
             tests/android/data/x86_va1
             tests/android/data/x86_objc_class
+            tests/android/data/x86_ld
             tests/android/data/x86_objc_super
             tests/android/data/x86_objc_stret
             tests/android/data/x86_mmapfile
@@ -271,6 +272,10 @@ jobs:
           "$OUT/test_va1" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_va1" | tee va1.txt
           grep -q "exit 169" va1.txt
           echo "VA1 OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_ld" tests/android/test_ld.c -ldl
+          "$OUT/test_ld" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_ld" | tee ld.txt
+          grep -q "exit 4 want 4" ld.txt
+          echo "LD OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_objc_class" tests/android/test_objc_class.c -ldl
           "$OUT/test_objc_class" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_objc_class" | tee objc_class.txt
           grep -q "callbacks add=10(want 10) twice=14(want 14) plusOne=8(want 8)" objc_class.txt
