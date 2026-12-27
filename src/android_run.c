@@ -90,6 +90,7 @@ int ocerz_android_ordering_state(void)
    failure: -1 mem_init, -2 vm_init, -3 load_image, -4 setup_stack. */
 int ocerz_android_bind_imports(const char *path, int *unknown_out);
 int ocerz_android_objc_fix_selrefs(const char *path, uint64_t slide);
+int ocerz_android_load_dylibs(const char *main_path);
 int ocerz_android_objc_register(void);
 
 /* Identity guest memory (guest_base == 0): the guest then sees the host's own addresses, which is
@@ -178,6 +179,13 @@ int ocerz_android_run(const char *path, int argc, char **argv, char **envp)
 
     if (ocerz_load_image(path, &g_vm.image) != OCERZ_OK)
         return -3;
+    /* The dylibs the image names: load them and index their exports before the
+       image's imports are bound (src/android_dylib.c). */
+    {
+        int nd = ocerz_android_load_dylibs(path);
+        if (nd > 0)
+            fprintf(stderr, "ocerz: %d dylibs loaded from %s\n", nd, path);
+    }
     {
         int on = ocerz_android_objc_register();
         if (on >= 0)
