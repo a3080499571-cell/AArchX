@@ -62,6 +62,9 @@ if command -v gcc >/dev/null 2>&1; then
       -o "$N/coremark_native" 2>/dev/null || true
   if [ -x "$N/coremark_native" ]; then
     echo "=== [3] native aarch64: gcc -O2 ==="
-    "$N/coremark_native" | grep -E "CoreMark Size|Total time|Iterations/Sec|crcstate"
+    # the posix port is SEED_ARG: the seeds and the iteration count come from
+    # argv (0x0 0x0 0x66 <IT> = the 2K performance seed).  Without argv the
+    # count is 0 and CoreMark picks its own (about 600000) -- not comparable.
+    "$N/coremark_native" 0x0 0x0 0x66 "$IT" | grep -E "CoreMark Size|Total time|Iterations/Sec|crcstate"
   fi
 fi

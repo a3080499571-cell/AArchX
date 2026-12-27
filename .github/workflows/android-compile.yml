@@ -2,6 +2,11 @@ name: android-compile
 
 on:
   workflow_dispatch:
+    inputs:
+      bench_it:
+        description: 'CoreMark iterations for the coremark-bench job (default 1000; 300000 = a valid >=10s score)'
+        required: false
+        default: '1000'
 
 permissions:
   contents: read
@@ -366,7 +371,8 @@ jobs:
           python3 tools/macho2elf.py src/abicall.s "$OUT/abicall.s"
           clang $FLAGS -c "$OUT/abicall.s" -o "$OUT/obj/abicall.o"
           clang -target aarch64-linux-gnu -march=armv8.1-a -shared -fPIC -o "$OUT/libocerz.so" "$OUT/obj"/*.o -lm
-          IT=${BENCH_IT:-1000}
+          IT="${{ github.event.inputs.bench_it }}"
+          IT=${IT:-1000}
           sh tests/bench/coremark/bench_local.sh "$IT" "$OUT/libocerz.so" | tee bench.txt
           grep -q "CoreMark Size    : 666" bench.txt
           grep -q "Iterations/Sec" bench.txt
