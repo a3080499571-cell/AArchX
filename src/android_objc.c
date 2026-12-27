@@ -54,6 +54,7 @@
 /* src/android_bridge.c */
 const void *ocerz_android_bridge_fn(int number);
 int ocerz_android_bridge_lookup(const char *name);
+const void *ocerz_android_bridge_lookup_data(const char *name);
 
 /* src/android_objc_enc.c */
 int ocerz_android_objc_notation(const char *encoding, char *out, size_t outlen, int *nargs);
@@ -64,6 +65,10 @@ struct android_objc_host {
     void *(*class_getInstanceMethod)(void *, void *);
     const char *(*method_getTypeEncoding)(void *);
     void *(*sel_registerName)(const char *);
+    void *(*objc_allocateClassPair)(void *, const char *, size_t);
+    void (*objc_registerClassPair)(void *);
+    int (*class_addMethod)(void *, void *, void *, const char *);
+    int (*class_addIvar)(void *, const char *, size_t, uint8_t, const char *);
 };
 static struct android_objc_host g_host;
 static int g_host_ready;
@@ -82,9 +87,21 @@ static int host_ready(void)
     g_host.class_getInstanceMethod = find_host("_class_getInstanceMethod");
     g_host.method_getTypeEncoding = find_host("_method_getTypeEncoding");
     g_host.sel_registerName = find_host("_sel_registerName");
+    g_host.objc_allocateClassPair = find_host("_objc_allocateClassPair");
+    g_host.objc_registerClassPair = find_host("_objc_registerClassPair");
+    g_host.class_addMethod = find_host("_class_addMethod");
+    g_host.class_addIvar = find_host("_class_addIvar");
     g_host_ready = g_host.object_getClass && g_host.class_getInstanceMethod &&
                    g_host.method_getTypeEncoding;
     return g_host_ready;
+}
+
+static int class_registration_ready(void)
+{
+    if (!host_ready())
+        return 0;
+    return g_host.objc_allocateClassPair && g_host.objc_registerClassPair &&
+           g_host.class_addMethod && g_host.sel_registerName;
 }
 
 /* The ABI signature of the method `sel` of the object `recv`, as a notation in
@@ -239,4 +256,231 @@ int ocerz_android_objc_fix_selrefs(const char *path, uint64_t slide)
     free(cmds);
     close(fd);
     return rewritten;
+}
+
+/* ---- guest classes -------------------------------------------------------
+   An x86_64 image's own Objective-C classes live in its __objc_classlist:
+   class_t -> class_ro_t -> name / instance methods / ivars.  The host runtime
+   does not know them until they are recreated with objc_allocateClassPair and
+   class_addMethod.  A method IMP is x86 code, so it is handed to the host as an
+   ABI callback trampoline (ocerz_abi_callback_intern) rather than as a raw
+   pointer.  The host class pointer is kept in a raw-class map so a guest
+   subclass can find its host superclass. */
+
+struct objc_class_entry {
+    uint64_t raw;
+    int state;       /* 0 unvisited, 1 visiting, 2 done */
+    void *host;
+};
+
+static const char *objc_guest_string(uint64_t gaddr)
+{
+    if (!gaddr || !ocerz_addr_readable(gaddr))
+        return NULL;
+    return (const char *)ocerz_g2h(gaddr);
+}
+
+/* Recreate one guest method list on a host class or metaclass. */
+static void objc_register_method_list(void *host_cls, uint64_t list_addr)
+{
+    if (!host_cls || !list_addr || !ocerz_addr_readable(list_addr))
+        return;
+    uint32_t entsize_flags = (uint32_t)ocerz_ld(list_addr, 4);
+    uint32_t count = (uint32_t)ocerz_ld(list_addr + 4, 4);
+    uint32_t entsize = entsize_flags & ~3u;
+    if (entsize < 24u)
+        entsize = 24u;
+    if (count > 4096u)
+        count = 4096u;
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t entry = list_addr + 8 + (uint64_t)i * entsize;
+        if (!ocerz_addr_readable(entry + 24))
+            break;
+        const char *name = objc_guest_string(ocerz_ld(entry, 8));
+        const char *types = objc_guest_string(ocerz_ld(entry + 8, 8));
+        uint64_t imp = ocerz_ld(entry + 16, 8);
+        if (!name || !*name || !types || !*types || !imp)
+            continue;
+        void *sel = g_host.sel_registerName(name);
+        if (!sel)
+            continue;
+        char notation[OCERZ_OBJC_NOTATION_MAX];
+        if (ocerz_android_objc_notation(types, notation, sizeof notation, NULL) != 0)
+            continue;
+        void *callback = ocerz_abi_callback_intern(imp, notation);
+        if (!callback)
+            continue;
+        g_host.class_addMethod(host_cls, sel, callback, types);
+    }
+}
+
+/* Recreate the guest's ivars, skipping isa (the host class already has one). */
+static void objc_register_ivars(void *host_cls, uint64_t list_addr)
+{
+    if (!host_cls || !g_host.class_addIvar || !list_addr || !ocerz_addr_readable(list_addr))
+        return;
+    uint32_t entsize_flags = (uint32_t)ocerz_ld(list_addr, 4);
+    uint32_t count = (uint32_t)ocerz_ld(list_addr + 4, 4);
+    uint32_t entsize = entsize_flags & ~3u;
+    if (entsize < 32u)
+        entsize = 32u;
+    if (count > 4096u)
+        count = 4096u;
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t entry = list_addr + 8 + (uint64_t)i * entsize;
+        if (!ocerz_addr_readable(entry + 32))
+            break;
+        const char *name = objc_guest_string(ocerz_ld(entry + 8, 8));
+        const char *type = objc_guest_string(ocerz_ld(entry + 16, 8));
+        uint32_t align = (uint32_t)ocerz_ld(entry + 24, 4);
+        uint32_t size = (uint32_t)ocerz_ld(entry + 28, 4);
+        if (!name || !*name || strcmp(name, "isa") == 0)
+            continue;
+        g_host.class_addIvar(host_cls, name, size, (uint8_t)align, type);
+    }
+}
+
+static int objc_class_index(const struct objc_class_entry *entries, int n, uint64_t raw)
+{
+    for (int i = 0; i < n; i++)
+        if (entries[i].raw == raw)
+            return i;
+    return -1;
+}
+
+static void *objc_register_one_class(struct objc_class_entry *entries, int n, int idx)
+{
+    struct objc_class_entry *e = &entries[idx];
+    if (e->state == 2)
+        return e->host;
+    if (e->state == 1)
+        return NULL;
+    e->state = 1;
+
+    uint64_t raw = e->raw;
+    if (!raw || !ocerz_addr_readable(raw + 40))
+        return NULL;
+    uint64_t data = ocerz_ld(raw + 32, 8) & ~7ULL;
+    if (!data || !ocerz_addr_readable(data + 72))
+        return NULL;
+    uint32_t flags = (uint32_t)ocerz_ld(data, 4);
+    uint64_t name_ptr = ocerz_ld(data + 24, 8);
+    uint64_t methods = ocerz_ld(data + 32, 8);
+    uint64_t ivars = ocerz_ld(data + 48, 8);
+    const char *name = objc_guest_string(name_ptr);
+    if (!name || !*name)
+        return NULL;
+
+    uint64_t raw_super = ocerz_ld(raw + 8, 8);
+    void *host_super = NULL;
+    if (raw_super) {
+        int super_idx = objc_class_index(entries, n, raw_super);
+        if (super_idx >= 0)
+            host_super = objc_register_one_class(entries, n, super_idx);
+        else
+            host_super = (void *)(uintptr_t)raw_super;   /* bound host class */
+    } else if (!(flags & 2u)) {
+        /* Non-root with an unbound superclass: fall back to the host NSObject. */
+        const void *ns = ocerz_android_bridge_lookup_data("_OBJC_CLASS_$_NSObject");
+        if (ns)
+            host_super = (void *)(uintptr_t)ns;
+    }
+
+    void *host = g_host.objc_allocateClassPair(host_super, name, 0);
+    if (!host)
+        return NULL;
+    objc_register_ivars(host, ivars);
+    objc_register_method_list(host, methods);
+
+    uint64_t meta_raw = ocerz_ld(raw, 8);
+    if (meta_raw && ocerz_addr_readable(meta_raw + 40)) {
+        uint64_t meta_data = ocerz_ld(meta_raw + 32, 8) & ~7ULL;
+        if (meta_data && ocerz_addr_readable(meta_data + 72)) {
+            void *meta = g_host.object_getClass(host);
+            if (meta && meta != host)
+                objc_register_method_list(meta, ocerz_ld(meta_data + 32, 8));
+        }
+    }
+    g_host.objc_registerClassPair(host);
+    e->host = host;
+    e->state = 2;
+    return host;
+}
+
+/* Recreate every guest class in the image's __objc_classlist in the host
+   runtime.  Returns the number of classes registered, or 0 when there is no
+   classlist / the host class APIs were not registered. */
+int ocerz_android_objc_register_classes(const char *path, uint64_t slide)
+{
+    if (!path || !class_registration_ready())
+        return 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    struct mach_header_64 mh;
+    if (read(fd, &mh, sizeof mh) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu) {
+        close(fd);
+        return 0;
+    }
+    uint8_t *cmds = (uint8_t *)malloc(mh.sizeofcmds);
+    if (!cmds) { close(fd); return 0; }
+    if (pread(fd, cmds, mh.sizeofcmds, (off_t)sizeof mh) != (ssize_t)mh.sizeofcmds) {
+        free(cmds); close(fd); return 0;
+    }
+
+    struct { uint64_t addr, size; } lists[8];
+    int nlists = 0;
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < mh.ncmds; i++) {
+        if (at + 8 > mh.sizeofcmds) break;
+        uint32_t cmd, cmdsize;
+        memcpy(&cmd, cmds + at, 4);
+        memcpy(&cmdsize, cmds + at + 4, 4);
+        if (cmdsize < 8 || at + cmdsize > mh.sizeofcmds) break;
+        if (cmd == 0x19u /* LC_SEGMENT_64 */ && cmdsize >= sizeof(struct segment_command_64)) {
+            struct segment_command_64 sc;
+            memcpy(&sc, cmds + at, sizeof sc);
+            uint32_t so = at + (uint32_t)sizeof(struct segment_command_64);
+            for (uint32_t k = 0; k < sc.nsects && so + sizeof(struct section_64) <= at + cmdsize;
+                 k++, so += sizeof(struct section_64)) {
+                struct section_64 s;
+                memcpy(&s, cmds + so, sizeof s);
+                if (strncmp(s.sectname, "__objc_classlist", sizeof s.sectname) == 0 &&
+                    nlists < (int)(sizeof lists / sizeof lists[0])) {
+                    lists[nlists].addr = s.addr + slide;
+                    lists[nlists].size = s.size;
+                    nlists++;
+                }
+            }
+        }
+        at += cmdsize;
+    }
+    free(cmds);
+    close(fd);
+    if (nlists == 0)
+        return 0;
+
+    int cap = 0;
+    for (int i = 0; i < nlists; i++)
+        cap += (int)(lists[i].size / 8);
+    if (cap <= 0)
+        return 0;
+    struct objc_class_entry *entries = (struct objc_class_entry *)calloc((size_t)cap, sizeof *entries);
+    if (!entries)
+        return 0;
+    int n = 0;
+    for (int li = 0; li < nlists; li++) {
+        uint64_t nptr = lists[li].size / 8;
+        for (uint64_t j = 0; j < nptr && n < cap; j++) {
+            uint64_t raw = ocerz_ld(lists[li].addr + j * 8, 8);
+            if (raw)
+                entries[n++].raw = raw;
+        }
+    }
+    int registered = 0;
+    for (int i = 0; i < n; i++)
+        if (objc_register_one_class(entries, n, i))
+            registered++;
+    free(entries);
+    return registered;
 }
