@@ -12,6 +12,7 @@
 #include "ocerz/cpu.h"
 #include "ocerz/loader.h"
 #include "ocerz/mem.h"
+#include "ocerz/tcache.h"
 #include "ocerz/interp.h"
 
 #include <fcntl.h>
@@ -180,6 +181,13 @@ int ocerz_android_run(const char *path, int argc, char **argv, char **envp)
 
     if (ocerz_load_image(path, &g_vm.image) != OCERZ_OK)
         return -3;
+    /* The disk translation cache keeps records by guest address; the macOS
+       build recognises its shared cache through cache.c.  On Android the
+       executable's own host range is what may be kept (jit.c: tc_fixed ->
+       ocerz_cache_region).  Records are only written with identity memory
+       (guest_base == 0), which Machlator sets (OCERZ_IDENTITY=1). */
+    ocerz_android_tcache_add_image((uint64_t)(uintptr_t)ocerz_g2h(g_vm.image.vmaddr_lo),
+                                   (uint64_t)(uintptr_t)ocerz_g2h(g_vm.image.vmaddr_hi));
     /* The dylibs the image names: load them and index their exports before the
        image's imports are bound (src/android_dylib.c). */
     {

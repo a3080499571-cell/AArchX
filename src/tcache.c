@@ -159,6 +159,9 @@
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <os/lock.h>
+#else
+#include <elf.h>
+#include <stdatomic.h>
 #endif
 #include <pthread.h>
 #include <stdio.h>
@@ -327,6 +330,122 @@ static int cmp_str(const void *a, const void *b)
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
+#if !defined(__APPLE__)
+/* The GNU build-id note of the ELF object that holds `addr` (libocerz.so).
+   Android's Mach-O stand-in has no LC_UUID, so the translator's own build
+   identity comes from the ELF: a rebuilt libocerz.so then opens its own store
+   instead of reading records another JIT build wrote. */
+static uint64_t fingerprint(void);
+
+/* dl_iterate_phdr's first four fields (the rest are newer additions, never
+   read here); declared locally because glibc only exposes it with _GNU_SOURCE,
+   and android_compat.h's Dl_info would clash with glibc's dlfcn.h if that were
+   defined file-wide. */
+struct tc_phdr_info {
+    uint64_t dlpi_addr;
+    const char *dlpi_name;
+    const Elf64_Phdr *dlpi_phdr;
+    uint16_t dlpi_phnum;
+};
+extern int dl_iterate_phdr(int (*)(struct tc_phdr_info *, size_t, void *), void *);
+
+struct tc_build_id_walk {
+    uintptr_t addr;
+    uint8_t id[64];
+    size_t len;
+};
+
+static int tc_build_id_cb(struct tc_phdr_info *info, size_t size, void *pv)
+{
+    (void)size;
+    struct tc_build_id_walk *w = (struct tc_build_id_walk *)pv;
+    int found = 0;
+    for (int i = 0; i < info->dlpi_phnum && !found; i++) {
+        const Elf64_Phdr *p = &info->dlpi_phdr[i];
+        if (p->p_type == PT_LOAD &&
+            w->addr >= (uintptr_t)(info->dlpi_addr + p->p_vaddr) &&
+            w->addr < (uintptr_t)(info->dlpi_addr + p->p_vaddr + p->p_memsz))
+            found = 1;
+    }
+    if (!found)
+        return 0;
+    for (int i = 0; i < info->dlpi_phnum && w->len == 0; i++) {
+        const Elf64_Phdr *p = &info->dlpi_phdr[i];
+        if (p->p_type != PT_NOTE)
+            continue;
+        const uint8_t *at = (const uint8_t *)(uintptr_t)(info->dlpi_addr + p->p_vaddr);
+        const uint8_t *end = at + p->p_memsz;
+        while (at + sizeof(Elf64_Nhdr) <= end) {
+            Elf64_Nhdr nh;
+            memcpy(&nh, at, sizeof nh);
+            const uint8_t *name = at + sizeof nh;
+            const uint8_t *desc = name + ((nh.n_namesz + 3) & ~(size_t)3);
+            const uint8_t *next = desc + ((nh.n_descsz + 3) & ~(size_t)3);
+            if (next > end || desc < name)
+                break;
+            if (nh.n_type == NT_GNU_BUILD_ID && nh.n_namesz == 4 && memcmp(name, "GNU", 3) == 0) {
+                size_t n = nh.n_descsz < sizeof w->id ? nh.n_descsz : sizeof w->id;
+                memcpy(w->id, desc, n);
+                w->len = n;
+                break;
+            }
+            at = next;
+        }
+    }
+    return 1;   /* this is our object; stop */
+}
+
+static size_t self_build_id(uint8_t *out, size_t cap)
+{
+    struct tc_build_id_walk w;
+    memset(&w, 0, sizeof w);
+    w.addr = (uintptr_t)&fingerprint;
+    dl_iterate_phdr(tc_build_id_cb, &w);
+    if (w.len > cap)
+        w.len = cap;
+    if (w.len)
+        memcpy(out, w.id, w.len);
+    return w.len;
+}
+#endif
+
+#if !defined(__APPLE__)
+/* ---- which addresses may be kept (Android) --------------------------------
+   jit.c's tc_fixed() asks ocerz_cache_region() whether a host address lies in
+   memory whose translation may be stored under its guest address.  The macOS
+   build answers from its dyld shared cache (cache.c); Android has none, so
+   android_run.c registers the host range of the executable it loaded and this
+   implementation answers from those ranges.  It overrides the weak
+   ocerz_cache_region in android_stubs.c. */
+#define OCERZ_TC_REGION_MAX 16
+static struct { uintptr_t lo, hi; } g_tc_regions[OCERZ_TC_REGION_MAX];
+static _Atomic int g_tc_regions_n;
+
+void ocerz_android_tcache_add_image(uint64_t lo, uint64_t hi)
+{
+    if (!lo || hi <= lo)
+        return;
+    int n = atomic_load(&g_tc_regions_n);
+    for (int i = 0; i < n; i++)
+        if (g_tc_regions[i].lo == (uintptr_t)lo && g_tc_regions[i].hi == (uintptr_t)hi)
+            return;
+    if (n >= OCERZ_TC_REGION_MAX)
+        return;
+    g_tc_regions[n].lo = (uintptr_t)lo;
+    g_tc_regions[n].hi = (uintptr_t)hi;
+    atomic_store(&g_tc_regions_n, n + 1);
+}
+
+int ocerz_cache_region(uintptr_t addr)
+{
+    int n = atomic_load(&g_tc_regions_n);
+    for (int i = 0; i < n; i++)
+        if (addr >= g_tc_regions[i].lo && addr < g_tc_regions[i].hi)
+            return 1;
+    return 0;
+}
+#endif
+
 static uint64_t fingerprint(void)
 {
     uint64_t h = 0xcbf29ce484222325ull;
@@ -341,6 +460,14 @@ static uint64_t fingerprint(void)
             lc += c->cmdsize;
         }
     }
+#if !defined(__APPLE__)
+    {
+        uint8_t id[64];
+        size_t n = self_build_id(id, sizeof id);
+        if (n)
+            h = fnv(h, id, n);
+    }
+#endif
     uint64_t v[4] = { (uint64_t)ocerz_mode, ocerz_low_base, ocerz_top_base, ocerz_guest_base };
     h = fnv(h, v, sizeof v);
     char model[128] = "";
