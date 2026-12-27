@@ -160,6 +160,8 @@ jobs:
             tests/android/data/x86_exc3
             tests/android/data/x86_exc_objc
             tests/android/data/x86_exc5
+            tests/android/data/x86_exc6
+            tests/android/data/x86_exc_unexp
             tests/android/data/x86_arg6
             tests/android/data/loopbench
             tests/android/data/manyblocks

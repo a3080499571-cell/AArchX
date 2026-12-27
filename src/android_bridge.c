@@ -410,6 +410,9 @@ static const int g_guest_arg_regs[6] = { OCERZ_RDI, OCERZ_RSI, OCERZ_RDX, OCERZ_
 #define ANDROID_EXC_OBJC_BEGIN  9
 #define ANDROID_EXC_OBJC_END    10
 #define ANDROID_EXC_PERSONALITY 11
+#define ANDROID_EXC_UNEXPECTED 12
+#define ANDROID_EXC_TERMINATE  13
+#define ANDROID_EXC_SET_TERM   14
 static int android_exc_dispatch(int kind, OcerzCPU *cpu);
 
 /* Register (or upgrade) one exception entry by symbol name.  An entry that
@@ -521,6 +524,14 @@ int ocerz_android_exc_register(void)
        personality it would see the same thing this file computes. */
     if (exc_register("___gxx_personality_v0", ANDROID_EXC_PERSONALITY) >= 0) n++;
     if (exc_register("___objc_personality_v0", ANDROID_EXC_PERSONALITY) >= 0) n++;
+    /* exception-spec / ill-formed-C++ corners: a real libc++abi image imports
+       these, and without an entry they would fall into an empty stub and
+       return, leaving the C++ runtime in a state that looks like success. */
+    if (exc_register("___cxa_call_unexpected", ANDROID_EXC_UNEXPECTED) >= 0) n++;
+    if (exc_register("___cxa_call_terminate", ANDROID_EXC_TERMINATE) >= 0) n++;
+    if (exc_register("__ZSt9terminatev", ANDROID_EXC_TERMINATE) >= 0) n++;
+    if (exc_register("__ZSt14set_terminatePFvvE", ANDROID_EXC_SET_TERM) >= 0) n++;
+    if (exc_register("___cxa_pure_virtual", ANDROID_EXC_TERMINATE) >= 0) n++;
     return n;
 }
 
@@ -1548,6 +1559,28 @@ static int android_exc_dispatch(int kind, OcerzCPU *cpu)
         return OCERZ_STEP_OK;
     case ANDROID_EXC_PERSONALITY:
         cpu->gpr[OCERZ_RAX] = 8;   /* _URC_CONTINUE_UNWIND */
+        return OCERZ_STEP_OK;
+    case ANDROID_EXC_UNEXPECTED: {
+        /* __cxa_call_unexpected: the exception thrown out of a function with a
+           throw() spec.  C++ semantics: call the unexpected handler then
+           rethrow; a libc++abi image imports it only for that path.  Rethrow
+           the current exception (into handlers above) so a catch(...) still
+           sees it; with no active exception it is a terminate. */
+        int rc = ocerz_android_cxa_rethrow(cpu);
+        if (rc < 0)
+            return OCERZ_STEP_FATAL;
+        return OCERZ_STEP_REDIRECT;
+    }
+    case ANDROID_EXC_TERMINATE:
+        if (getenv("OCERZ_EXCLOG"))
+            fprintf(stderr, "ocerz: exc: std::terminate called from rip=%#llx\n",
+                    (unsigned long long)cpu->rip);
+        return OCERZ_STEP_FATAL;
+    case ANDROID_EXC_SET_TERM:
+        /* std::set_terminate: the guest's terminate handler is not run (an
+           image with a custom handler would otherwise skip it); answer 0 so
+           the caller keeps going with the default handler. */
+        cpu->gpr[OCERZ_RAX] = 0;
         return OCERZ_STEP_OK;
     default:
         return OCERZ_EUNSUP;
