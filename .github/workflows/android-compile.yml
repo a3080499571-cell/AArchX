@@ -50,6 +50,7 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_class tests/android/test_objc_class.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_mmapfile tests/android/test_mmapfile.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_dirent tests/android/test_dirent.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_socket tests/android/test_socket.c -ldl
 
       - name: Inspect the shared library
         run: |
@@ -89,6 +90,7 @@ jobs:
             out/test_objc_class
             out/test_mmapfile
             out/test_dirent
+            out/test_socket
             tests/android/data/x86_add3
             tests/android/data/x86_hello
             tests/android/data/x86_thr
@@ -106,6 +108,7 @@ jobs:
             tests/android/data/x86_objc_class
             tests/android/data/x86_mmapfile
             tests/android/data/x86_dirent
+            tests/android/data/x86_socket
 
   linux-arm-run:
     runs-on: ubuntu-24.04-arm
@@ -223,4 +226,8 @@ jobs:
           "$OUT/test_dirent" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_dirent" | tee dirent.txt
           grep -q "exit 1" dirent.txt
           echo "DIRENT OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_socket" tests/android/test_socket.c -ldl
+          "$OUT/test_socket" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_socket" | tee socket.txt
+          grep -q "exit 1" socket.txt
+          echo "SOCKET OK"
           echo "OBJC CLASS OK"
