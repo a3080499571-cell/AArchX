@@ -66,6 +66,62 @@ static int android_bsdthread_create(OcerzVM *vm, OcerzCPU *cpu, const uint64_t a
 static int android_bsdthread_register(OcerzCPU *cpu, const uint64_t a[6]);
 static int android_bsdthread_terminate(OcerzVM *vm, OcerzCPU *cpu, const uint64_t a[6]);
 
+/* ---- memory-mapping syscalls -------------------------------------------
+ * Darwin's mmap(197) / munmap(73) / mprotect(74) / madvise(75), in the guest's
+ * address space (ocerz_mem's arena), not the host's.  The flags are Darwin's,
+ * which differ from Linux's: MAP_ANON is 0x1000 (Linux 0x20), MAP_FIXED is
+ * 0x10 (same), MAP_SHARED is 0x1 (same), MAP_PRIVATE is 0x2 (same).
+ *
+ * Only anonymous mappings are handled: a file mapping (fd >= 0, no MAP_ANON)
+ * reads the file into the guest arena, which is what a game's data files need
+ * but which is not implemented yet -- such a call returns ENOSYS rather than
+ * lying with a zeroed map.  */
+#define DARWIN_MAP_SHARED 0x0001
+#define DARWIN_MAP_PRIVATE 0x0002
+#define DARWIN_MAP_FIXED 0x0010
+#define DARWIN_MAP_ANON 0x1000
+#define DARWIN_MAP_NORESERVE 0x0040
+
+static int guest_mmap(OcerzVM *vm, OcerzCPU *cpu, const uint64_t a[6], uint64_t *out)
+{
+    uint64_t addr = a[0], len = a[1];
+    int prot = (int)a[2], flags = (int)a[3];
+    int fd = (int)(int64_t)a[4];
+    uint64_t off = a[5];
+    (void)off;
+    if (len == 0)
+        return EINVAL;
+    const int anon = (flags & DARWIN_MAP_ANON) != 0 || fd < 0;
+    const int fixed = (flags & DARWIN_MAP_FIXED) != 0;
+    if (!anon) {
+        /* A file mapping: read it in.  Not done yet, and a zeroed mapping would be a lie. */
+        fprintf(stderr, "ocerz: mmap(file) fd=%d len=%llu not supported yet\n", fd, (unsigned long long)len);
+        return ENOSYS;
+    }
+    if ((flags & DARWIN_MAP_SHARED) && (prot & PROT_WRITE))
+        ocerz_jit_require_ordered(vm);
+    if (fixed) {
+        if (addr == 0 || (addr & 0xfff))
+            return EINVAL;
+        int rc = ocerz_map_fixed(addr, len, prot);
+        if (rc != OCERZ_OK && ocerz_mem_register_range(addr, addr + len) == OCERZ_OK)
+            rc = ocerz_map_fixed(addr, len, prot);
+        if (rc != OCERZ_OK)
+            return ENOMEM;
+        *out = addr;
+        return 0;
+    }
+    uint64_t g = 0;
+    if (addr != 0 && ocerz_map_hint(addr, len, prot) == OCERZ_OK)
+        g = addr & ~0x3fffull;
+    if (g == 0)
+        g = ocerz_map_anywhere(len, prot);
+    if (g == 0)
+        return ENOMEM;
+    *out = g;
+    return 0;
+}
+
 int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
 {
     uint64_t rax = cpu->gpr[OCERZ_RAX];
@@ -104,6 +160,27 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             ret_ok(cpu, (uint64_t)r);
             break;
         }
+        case 197: {            /* mmap(addr, len, prot, flags, fd, off) */
+            uint64_t g = 0;
+            int e = guest_mmap(vm, cpu, a, &g);
+            if (e) { ret_err(cpu, e); break; }
+            ret_ok(cpu, g);
+            break;
+        }
+        case 73: {             /* munmap(addr, len) */
+            ocerz_unmap(a[0], a[1]);
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 74: {             /* mprotect(addr, len, prot) */
+            int rc = ocerz_protect(a[0], a[1], (int)a[2]);
+            if (rc != OCERZ_OK) { ret_err(cpu, EINVAL); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 75:               /* madvise(addr, len, advice) */
+            ret_ok(cpu, 0);
+            break;
         case 360:              /* bsdthread_create(func, funarg, stack, pth, flags) */
             return android_bsdthread_create(vm, cpu, a);
         case 366:              /* bsdthread_register(pthread_start, ...) */
