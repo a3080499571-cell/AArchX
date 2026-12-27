@@ -841,7 +841,7 @@
  * deliberately produce wrong state and must never be enabled outside a
  * benchmark.
  */
-#if !defined(__BIONIC__)
+#if !defined(__BIONIC__) || (defined(__ANDROID_API__) && __ANDROID_API__ >= 33)
 #include <execinfo.h>
 #endif
 #include <dlfcn.h>
