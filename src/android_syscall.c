@@ -617,29 +617,134 @@ static int android_sigaltstack_syscall(OcerzCPU *cpu, const uint64_t a[6])
 
 static int android_kill_syscall(OcerzVM *vm, OcerzCPU *cpu, const uint64_t a[6])
 {
-    (void)vm;
     int pid = (int)a[0];
     int sig = (int)a[1];
     if (sig == 0)
         return 0;
     if (pid != 0 && pid != (int)getpid() && pid != -1)
         return ESRCH;
+    if (sig < 1 || sig > 31)
+        return EINVAL;
+    uint64_t bit = 1ull << (sig - 1);
+    /* A blocked signal is only made pending, whatever its disposition: that is what
+       sigwait/sigsuspend rely on (a blocked SIGUSR2 with no handler must not kill the
+       process).  This check comes before the default-action branch. */
+    if (cpu->sig_mask & bit) {
+        __atomic_or_fetch(&cpu->sig_pending, bit, __ATOMIC_SEQ_CST);
+        return 0;
+    }
     if (!android_sig_catchable(sig)) {
-        /* no handler: Darwin's default action for a fatal signal ends the process */
-        if (sig >= 1 && sig < 32 && sig != 9 && sig != 17 && sig != 18 && sig != 19 && sig != 28) {
+        /* no handler and not blocked: Darwin's default action for a fatal signal ends the
+           process (SIGCHLD/SIGCONT/SIGWINCH/... ignored; SIGSTOP, SIGKILL cannot be caught) */
+        int ignored = (sig == 9 || sig == 17 || sig == 18 || sig == 19 || sig == 28);
+        if (!ignored) {
             ocerz_vm_request_exit(vm, 128 + sig);
             cpu->terminated = 1;
         }
         return 0;
     }
-    uint64_t bit = 1ull << (sig - 1);
-    if (cpu->sig_mask & bit) {
-        __atomic_or_fetch(&cpu->sig_pending, bit, __ATOMIC_SEQ_CST);
-        return 0;
-    }
     if (!ocerz_signal_deliver(cpu, sig, 0, 0, 0))
         __atomic_or_fetch(&cpu->sig_pending, bit, __ATOMIC_SEQ_CST);
     return 0;
+}
+
+
+/* ---- waiting for a signal: sigsuspend(111), sigwait(330), pthread_kill(328) ----
+ *
+ * sigsuspend(set): the mask becomes `set` for the duration and the thread sleeps
+ * until a signal that `set` lets through arrives; then the mask is restored and
+ * the syscall returns EINTR, with the handler run (the frame is built when the
+ * wait ends, as the macOS build's sys_sigsuspend does).
+ *
+ * sigwait(set, sigp): same wait, but the signal is NOT delivered to a handler:
+ * its number is returned through `*sigp`.  Only a signal in `set` counts.
+ *
+ * pthread_kill(thread, sig): `thread` is the guest's pthread_t (the `pth` block
+ * bsdthread_create was given).  Aimed at this thread it is kill(self); aimed at
+ * another guest thread the target's pending word gets the bit, and the target
+ * delivers it at its next signal check point.  A thread we never saw: ESRCH.
+ *
+ * The thread table is ours: bsdthread_create records the OcerzCPU it starts for
+ * each `pth`, and the worker removes it when the thread ends. */
+
+struct android_thr {
+    uint64_t pth;
+    OcerzCPU *cpu;
+};
+static struct android_thr g_thrs[256];
+static int g_thrs_n;
+static pthread_mutex_t g_thrs_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void android_thr_add(uint64_t pth, OcerzCPU *cpu)
+{
+    if (!pth || !cpu)
+        return;
+    pthread_mutex_lock(&g_thrs_lock);
+    for (int i = 0; i < g_thrs_n; i++)
+        if (g_thrs[i].pth == pth) { g_thrs[i].cpu = cpu; pthread_mutex_unlock(&g_thrs_lock); return; }
+    if (g_thrs_n < (int)(sizeof g_thrs / sizeof g_thrs[0])) {
+        g_thrs[g_thrs_n].pth = pth;
+        g_thrs[g_thrs_n].cpu = cpu;
+        g_thrs_n++;
+    }
+    pthread_mutex_unlock(&g_thrs_lock);
+}
+
+static void android_thr_del(OcerzCPU *cpu)
+{
+    pthread_mutex_lock(&g_thrs_lock);
+    for (int i = 0; i < g_thrs_n; i++)
+        if (g_thrs[i].cpu == cpu) {
+            g_thrs[i] = g_thrs[g_thrs_n - 1];
+            g_thrs_n--;
+            break;
+        }
+    pthread_mutex_unlock(&g_thrs_lock);
+}
+
+static OcerzCPU *android_thr_find(uint64_t pth)
+{
+    OcerzCPU *found = NULL;
+    pthread_mutex_lock(&g_thrs_lock);
+    for (int i = 0; i < g_thrs_n; i++)
+        if (g_thrs[i].pth == pth) { found = g_thrs[i].cpu; break; }
+    pthread_mutex_unlock(&g_thrs_lock);
+    return found;
+}
+
+/* Wait until a signal in `want` (a bit per signal, bit 0 = signal 1) is pending, with
+ * the mask temporarily `mask`.  Returns the signal number, or 0 when the process ends.
+ * `deliver` = 1: the handler runs (sigsuspend); 0: the caller gets the number (sigwait). */
+static int android_wait_signal(OcerzCPU *cpu, uint64_t mask, uint64_t want, int deliver)
+{
+    uint64_t saved = cpu->sig_mask;
+    cpu->sig_mask = mask;
+    cpu->block_nokick = 1;
+    int caught = 0;
+    for (;;) {
+        uint32_t as = ocerz_take_pending_async_sig_mask(~((uint32_t)mask << 1) & ~1u);
+        if (as)
+            __atomic_or_fetch(&cpu->sig_pending, (uint64_t)(as >> 1), __ATOMIC_SEQ_CST);
+        uint64_t pend = __atomic_load_n(&cpu->sig_pending, __ATOMIC_SEQ_CST) & ~mask;
+        uint64_t hit = want ? (pend & want) : pend;
+        if (hit) {
+            caught = __builtin_ctzll(hit) + 1;
+            __atomic_and_fetch(&cpu->sig_pending, ~(1ull << (caught - 1)), __ATOMIC_SEQ_CST);
+            break;
+        }
+        if (__atomic_load_n(&cpu->vm->exited, __ATOMIC_ACQUIRE) || cpu->interrupt)
+            break;
+        struct timespec ts = { 0, 2 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    cpu->block_nokick = 0;
+    cpu->sig_mask = saved;
+    if (caught && deliver) {
+        g_deliver_src = 1;
+        if (!ocerz_signal_deliver(cpu, caught, 0, 0, 0))
+            __atomic_or_fetch(&cpu->sig_pending, 1ull << (caught - 1), __ATOMIC_SEQ_CST);
+    }
+    return caught;
 }
 
 int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
@@ -769,6 +874,52 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
         case 52: {             /* sigpending(set) */
             if (a[0])
                 ocerz_st(a[0], 4, (uint32_t)cpu->sig_pending);
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 111: {            /* sigsuspend(set) */
+            uint32_t mask = (uint32_t)a[0];
+            (void)android_wait_signal(cpu, mask, 0, 1);
+            ret_err(cpu, EINTR);   /* sigsuspend always returns EINTR */
+            break;
+        }
+        case 330: {            /* __sigwait(set, sigp) */
+            uint32_t want = a[0] ? (uint32_t)ocerz_ld(a[0], 4) : 0;
+            /* the wanted signals are normally *blocked* (that is how sigwait is used), so the
+               wait must look at them without the mask hiding them: pass a mask that lets them
+               through.  No handler runs (deliver = 0): the number goes to the caller. */
+            int got = android_wait_signal(cpu, cpu->sig_mask & ~(uint64_t)want, (uint64_t)want, 0);
+            if (!got) { ret_err(cpu, EINTR); break; }
+            if (a[1]) ocerz_st(a[1], 4, (uint64_t)got);
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 328: {            /* __pthread_kill(thread, sig) */
+            uint64_t pth = a[0];
+            int sig = (int)a[1];
+            if (sig < 0 || sig > 31) { ret_err(cpu, EINVAL); break; }
+            if (sig == 0) { ret_ok(cpu, 0); break; }
+            /* our own thread block: bsdthread_create wrote it into the TSD self slot that
+               gs_base points at; the main thread has no block (gs_base == 0), so a call with
+               thread == 0 means "this thread" as well */
+            uint64_t my_pth = cpu->gs_base ? ocerz_ld(cpu->gs_base, 8) : 0;
+            OcerzCPU *target = (pth == 0 || pth == my_pth) ? cpu : android_thr_find(pth);
+            if (!target) { ret_err(cpu, ESRCH); break; }
+            uint64_t bit = 1ull << (sig - 1);
+            if (target == cpu) {
+                /* self: deliver now if unmasked (kill's semantics), else leave pending */
+                if (cpu->sig_mask & bit) {
+                    __atomic_or_fetch(&cpu->sig_pending, bit, __ATOMIC_SEQ_CST);
+                } else {
+                    g_deliver_src = 1;
+                    if (!ocerz_signal_deliver(cpu, sig, 0, 0, 0))
+                        __atomic_or_fetch(&cpu->sig_pending, bit, __ATOMIC_SEQ_CST);
+                }
+            } else {
+                /* another guest thread: its pending bit; it is delivered at that
+                   thread's next signal check point (vm.c's loop tests sig_pending) */
+                __atomic_or_fetch(&target->sig_pending, bit, __ATOMIC_SEQ_CST);
+            }
             ret_ok(cpu, 0);
             break;
         }
@@ -1005,11 +1156,15 @@ struct android_worker {
     OcerzCPU cpu;
 };
 
+static void android_thr_del(OcerzCPU *cpu);
+static void android_thr_add(uint64_t pth, OcerzCPU *cpu);
+
 static void *android_worker_entry(void *p)
 {
     struct android_worker *w = (struct android_worker *)p;
     ocerz_jit_thread_appears(w->vm);
     ocerz_vm_run_cpu(w->vm, &w->cpu);
+    android_thr_del(&w->cpu);
     free(w);
     return NULL;
 }
@@ -1086,6 +1241,7 @@ static int android_bsdthread_create(OcerzVM *vm, OcerzCPU *cpu, const uint64_t a
         ret_err(cpu, ENOMEM);
         return OCERZ_STEP_OK;
     }
+    android_thr_add(pth, &w->cpu);
     ret_ok(cpu, pth);
     return OCERZ_STEP_OK;
 }
