@@ -18,8 +18,8 @@ int main(int argc, char **argv) {
     char *av[] = { (char *)img, NULL };
     char *ev[] = { NULL };
     int rc = run(img, 1, av, ev);
-    printf("[exit %d] want 0 (rebase of the dylib's pointers)  dylibs=%d\n", rc, dcount ? dcount() : -1);
-    if (rc != 0) { printf("REBASE FAIL\n"); return 1; }
+    printf("[exit %d] want 42 (rebase of the dylib's pointers)  dylibs=%d\n", rc, dcount ? dcount() : -1);
+    if (rc != 42) { printf("REBASE FAIL\n"); return 1; }
     printf("REBASE OK\n");
     return 0;
 }

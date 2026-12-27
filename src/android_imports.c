@@ -383,7 +383,8 @@ static uint64_t tlv_get(void *desc_host)
     pthread_mutex_unlock(&g_tlv_lock);
     if (!blk)
         return 0;
-    return ocerz_h2g(blk) + off;
+    /* A host address: the bridge's 'p' result class converts it with h2g. */
+    return (uint64_t)(uintptr_t)blk + off;
 }
 
 int ocerz_android_tlv_register(const OcerzImage *img)

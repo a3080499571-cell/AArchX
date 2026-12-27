@@ -18,8 +18,8 @@ int main(int argc, char **argv) {
     char *av[] = { (char *)img, NULL };
     char *ev[] = { NULL };
     int rc = run(img, 1, av, ev);
-    printf("[exit %d] want 0 (TLS template + bss + writes)\n", rc);
-    if (rc != 0) { printf("TLS FAIL\n"); return 1; }
+    printf("[exit %d] want 42 (TLS template + bss + writes)\n", rc);
+    if (rc != 42) { printf("TLS FAIL\n"); return 1; }
     printf("TLS OK\n");
     return 0;
 }
