@@ -80,6 +80,42 @@ struct bind_section {
     int is_stub;               /* pointers in __stubs are code, the slots elsewhere are data */
 };
 
+/* A section whose pointer slots are filled from the classic dyld bind opcode
+   stream.  __objc_data is the one this port needs: a guest class's superclass
+   and metaclass are bound there to host class objects (e.g. _OBJC_CLASS_$_NSObject). */
+struct bind_range { uint64_t start, end; };
+
+static uint64_t bind_uleb(const uint8_t **pp, const uint8_t *end)
+{
+    uint64_t v = 0;
+    unsigned shift = 0;
+    while (*pp < end && shift < 64) {
+        uint8_t b = *(*pp)++;
+        v |= (uint64_t)(b & 0x7fu) << shift;
+        if (!(b & 0x80u))
+            break;
+        shift += 7;
+    }
+    return v;
+}
+
+static int64_t bind_sleb(const uint8_t **pp, const uint8_t *end)
+{
+    int64_t v = 0;
+    unsigned shift = 0;
+    uint8_t b = 0;
+    while (*pp < end && shift < 64) {
+        b = *(*pp)++;
+        v |= (int64_t)(b & 0x7fu) << shift;
+        shift += 7;
+        if (!(b & 0x80u))
+            break;
+    }
+    if (shift < 64 && (b & 0x40u))
+        v |= -(int64_t)1 << shift;
+    return v;
+}
+
 int ocerz_android_bind_imports(const char *path, int *unknown_out)
 {
     int fd = open(path, O_RDONLY);
@@ -102,6 +138,11 @@ int ocerz_android_bind_imports(const char *path, int *unknown_out)
     int have_sym = 0, have_dsym = 0;
     struct bind_section secs[64];
     int nsecs = 0;
+    struct bind_range objc_data[16];
+    int nobjc_data = 0;
+    uint64_t seg_vmaddr[64];
+    int nseg = 0;
+    uint32_t bind_off = 0, bind_size = 0;
     uint64_t slide = 0;
     int have_slide = 0;
 
@@ -115,6 +156,8 @@ int ocerz_android_bind_imports(const char *path, int *unknown_out)
         if (cmd == 0x19u /* LC_SEGMENT_64 */ && cmdsize >= sizeof(struct segment_command_64)) {
             struct segment_command_64 sc;
             memcpy(&sc, cmds + at, sizeof sc);
+            if (nseg < (int)(sizeof seg_vmaddr / sizeof seg_vmaddr[0]))
+                seg_vmaddr[nseg++] = sc.vmaddr;
             /* the __TEXT segment is at the file's start: it gives the image's load address */
             if (sc.fileoff == 0 && sc.filesize > 0 && !have_slide) {
                 slide = sc.vmaddr;   /* the image is loaded with slide 0; vmaddr already includes it */
@@ -125,6 +168,12 @@ int ocerz_android_bind_imports(const char *path, int *unknown_out)
                  k++, so += sizeof(struct section_64)) {
                 struct section_64 s;
                 memcpy(&s, cmds + so, sizeof s);
+                if (strncmp(s.sectname, "__objc_data", sizeof s.sectname) == 0 &&
+                    nobjc_data < (int)(sizeof objc_data / sizeof objc_data[0])) {
+                    objc_data[nobjc_data].start = s.addr;
+                    objc_data[nobjc_data].end = s.addr + s.size;
+                    nobjc_data++;
+                }
                 uint32_t type = s.flags & 0xffu;
                 if (type == 8u /* S_SYMBOL_STUBS */ || type == 7u /* S_LAZY_SYMBOL_POINTERS */ ||
                     type == 6u /* S_NON_LAZY_SYMBOL_POINTERS */) {
@@ -144,6 +193,14 @@ int ocerz_android_bind_imports(const char *path, int *unknown_out)
         } else if (cmd == 0x0bu /* LC_DYSYMTAB */ && cmdsize >= sizeof(struct dysymtab_command)) {
             memcpy(&dsymt, cmds + at, sizeof dsymt);
             have_dsym = 1;
+        } else if ((cmd == 0x22u /* LC_DYLD_INFO */ || cmd == 0x80000022u /* LC_DYLD_INFO_ONLY */) &&
+                   cmdsize >= sizeof(struct dyld_info_command)) {
+            struct dyld_info_command di;
+            memcpy(&di, cmds + at, sizeof di);
+            if (di.bind_off && di.bind_size) {
+                bind_off = di.bind_off;
+                bind_size = di.bind_size;
+            }
         }
         at += cmdsize;
     }
@@ -225,6 +282,126 @@ int ocerz_android_bind_imports(const char *path, int *unknown_out)
         }
     }
     free(syms); free(strs); free(indirect);
+
+    /* The classic bind opcode stream is separate from the indirect symbol table.
+       Apply only binds whose target lies in __objc_data: those are the class
+       superclass / metaclass / cache pointers the ObjC class registrar reads.
+       The other sections are already handled above (or, for lazy stubs, by the
+       stub itself). */
+    if (bind_off && bind_size && nobjc_data > 0) {
+        uint8_t *bb = (uint8_t *)malloc(bind_size);
+        if (bb) {
+            int fd2 = open(path, O_RDONLY);
+            if (fd2 >= 0) {
+                if (pread(fd2, bb, bind_size, (off_t)bind_off) == (ssize_t)bind_size) {
+                    const uint8_t *p = bb, *end = bb + bind_size;
+                    int seg = -1, ordinal = 0, type = 0;
+                    uint64_t off = 0;
+                    const char *name = NULL;
+                    while (p < end) {
+                        uint8_t b = *p++;
+                        uint8_t op = b & 0xf0u, imm = b & 0x0fu;
+                        if (op == 0x00u) {
+                            continue;
+                        } else if (op == 0x10u) {
+                            ordinal = imm;
+                        } else if (op == 0x20u) {
+                            ordinal = (int)bind_uleb(&p, end);
+                        } else if (op == 0x30u) {
+                            ordinal = 0;
+                        } else if (op == 0x40u) {
+                            name = (const char *)p;
+                            p += strlen(name) + 1;
+                        } else if (op == 0x50u) {
+                            type = imm;
+                        } else if (op == 0x60u) {
+                            (void)bind_sleb(&p, end);
+                        } else if (op == 0x70u) {
+                            seg = imm;
+                            off = bind_uleb(&p, end);
+                        } else if (op == 0x80u) {
+                            off += bind_uleb(&p, end);
+                        } else if (op == 0x90u || op == 0xa0u || op == 0xb0u) {
+                            if (seg >= 0 && seg < nseg && name) {
+                                uint64_t slot = seg_vmaddr[seg] + off;
+                                int in_objc_data = 0;
+                                for (int r = 0; r < nobjc_data; r++)
+                                    if (slot >= objc_data[r].start && slot + 8 <= objc_data[r].end) {
+                                        in_objc_data = 1;
+                                        break;
+                                    }
+                                if (in_objc_data) {
+                                    uint64_t val = 0;
+                                    uint64_t dylib_sym = ocerz_android_dylib_lookup(name);
+                                    if (dylib_sym)
+                                        val = dylib_sym;
+                                    else {
+                                        const void *data = ocerz_android_bridge_lookup_data(name);
+                                        if (data)
+                                            val = (uint64_t)(uintptr_t)data;
+                                        else {
+                                            int entry_no = ocerz_android_bridge_lookup(name);
+                                            if (entry_no >= 0)
+                                                val = stub_for(entry_no);
+                                        }
+                                    }
+                                    if (val) {
+                                        ocerz_st(slot, 8, val);
+                                        bound++;
+                                    }
+                                }
+                            }
+                            if (op == 0x90u)
+                                off += 8;
+                            else if (op == 0xa0u)
+                                off += 8 + bind_uleb(&p, end);
+                            else
+                                off += 8 + (uint64_t)imm * 8;
+                        } else if (op == 0xc0u) {
+                            uint64_t count = bind_uleb(&p, end);
+                            uint64_t skip = bind_uleb(&p, end);
+                            for (uint64_t k = 0; k < count && p <= end; k++) {
+                                if (seg >= 0 && seg < nseg && name) {
+                                    uint64_t slot = seg_vmaddr[seg] + off;
+                                    int in_objc_data = 0;
+                                    for (int r = 0; r < nobjc_data; r++)
+                                        if (slot >= objc_data[r].start && slot + 8 <= objc_data[r].end) {
+                                            in_objc_data = 1;
+                                            break;
+                                        }
+                                    if (in_objc_data) {
+                                        uint64_t val = 0;
+                                        uint64_t dylib_sym = ocerz_android_dylib_lookup(name);
+                                        if (dylib_sym)
+                                            val = dylib_sym;
+                                        else {
+                                            const void *data = ocerz_android_bridge_lookup_data(name);
+                                            if (data)
+                                                val = (uint64_t)(uintptr_t)data;
+                                            else {
+                                                int entry_no = ocerz_android_bridge_lookup(name);
+                                                if (entry_no >= 0)
+                                                    val = stub_for(entry_no);
+                                            }
+                                        }
+                                        if (val) {
+                                            ocerz_st(slot, 8, val);
+                                            bound++;
+                                        }
+                                    }
+                                }
+                                off += 8 + skip;
+                            }
+                        } else {
+                            break;   /* threaded or unknown opcode */
+                        }
+                    }
+                }
+                close(fd2);
+            }
+            free(bb);
+        }
+    }
     if (unknown_out)
         *unknown_out = unknown;
     return bound;
