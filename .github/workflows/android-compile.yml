@@ -54,6 +54,9 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_dirent tests/android/test_dirent.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_socket tests/android/test_socket.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_block tests/android/test_block.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_rebase_dylib tests/android/test_rebase_dylib.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_chained tests/android/test_chained.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_tls tests/android/test_tls.c -ldl
 
       - name: Inspect the shared library
         run: |
@@ -97,6 +100,9 @@ jobs:
             out/test_dirent
             out/test_socket
             out/test_block
+            out/test_rebase_dylib
+            out/test_chained
+            out/test_tls
             tests/android/data/x86_add3
             tests/android/data/x86_hello
             tests/android/data/x86_thr
@@ -118,6 +124,9 @@ jobs:
             tests/android/data/x86_dirent
             tests/android/data/x86_socket
             tests/android/data/x86_block
+            tests/android/data/rebase_dylib
+            tests/android/data/chained
+            tests/android/data/tls
 
   linux-arm-run:
     runs-on: ubuntu-24.04-arm
@@ -251,4 +260,16 @@ jobs:
           "$OUT/test_block" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_block" | tee block.txt
           grep -q "BLOCK OK" block.txt
           echo "BLOCK OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_rebase_dylib" tests/android/test_rebase_dylib.c -ldl
+          "$OUT/test_rebase_dylib" "$OUT/libocerz.so" "$PWD/tests/android/data/rebase_dylib/main_rebase" | tee rebase_dylib.txt
+          grep -q "REBASE OK" rebase_dylib.txt
+          echo "REBASE OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_chained" tests/android/test_chained.c -ldl
+          "$OUT/test_chained" "$OUT/libocerz.so" "$PWD/tests/android/data/chained/main_chained" | tee chained.txt
+          grep -q "CHAINED OK" chained.txt
+          echo "CHAINED OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_tls" tests/android/test_tls.c -ldl
+          "$OUT/test_tls" "$OUT/libocerz.so" "$PWD/tests/android/data/tls/main_tls" | tee tls.txt
+          grep -q "TLS OK" tls.txt
+          echo "TLS OK"
           echo "OBJC CLASS OK"
