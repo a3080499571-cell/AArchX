@@ -107,7 +107,10 @@ jobs:
           OUT="$PWD/linux-out"
           mkdir -p "$OUT/obj"
           FLAGS="-target aarch64-linux-gnu -march=armv8.1-a -fPIC -O2 -Iinclude"
-          for f in decode a64emit flags flags_live interp interp_sse interp_ext x87 jit mem cpu loader tcache vm globals stack abi android_stubs android_syscall android_run android_bridge android_imports android_objc android_objc_enc; do
+          # the module list comes from scripts/build-android.sh, never a hand-kept copy
+          SRCS=$(sed -n 's/^SRCS="\([^"]*\)"$/\1/p' scripts/build-android.sh | head -1)
+          echo "modules: $SRCS"
+          for f in $SRCS; do
             clang $FLAGS -c "src/$f.c" -o "$OUT/obj/$f.o"
           done
           python3 tools/macho2elf.py src/leaf.s "$OUT/leaf_elf.s"
