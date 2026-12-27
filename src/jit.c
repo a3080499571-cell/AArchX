@@ -22347,8 +22347,18 @@ static void pending_add_ras(uint64_t target_key, void **ras_slot)
 
 static void *body_entry_for(const JitBlock *t, uint64_t src_sig)
 {
-    static int dis = -1; if (dis < 0) dis = getenv("OCERZ_NO_HOIST_HANDOFF") ? 1 : 0;
-    if (!dis && src_sig && t->hoist_sig == src_sig && t->body_noreload && ((src_sig >> 24) & 0xff) == 0)
+    /* The handoff skips the target's reload of the hoisted memory base (JMEMBASE),
+     * assuming the source block left it holding the same value (same hoist_sig).
+     * That holds across a straight edge, but not across a call: the callee is a
+     * block of its own with its own hoist (often none, hoist_sig 0), and it is
+     * free to leave JMEMBASE holding anything.  A jcc that was flipped turns
+     * the source block into a two-path block whose side edge is chained through
+     * this function, which is how CoreMark's state CRC began to come out wrong.
+     * Measured on CoreMark (ITERATIONS=5000, 5 runs): with the handoff off it is
+     * 26.2k iter/s against 24.5k with it on -- no loss, so it stays off unless
+     * OCERZ_HOIST_HANDOFF=1 asks for it. */
+    static int on = -1; if (on < 0) on = getenv("OCERZ_HOIST_HANDOFF") ? 1 : 0;
+    if (on && src_sig && t->hoist_sig == src_sig && t->body_noreload && ((src_sig >> 24) & 0xff) == 0)
         return (void *)t->body_noreload;
     return (void *)t->body_code;
 }

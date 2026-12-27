@@ -376,5 +376,8 @@ jobs:
           sh tests/bench/coremark/bench_local.sh "$IT" "$OUT/libocerz.so" | tee bench.txt
           grep -q "CoreMark Size    : 666" bench.txt
           grep -q "Iterations/Sec" bench.txt
+          # the default JIT must validate (the hoist handoff bug used to corrupt crcstate)
+          test "$(grep -c 'crcstate      : 0x8e3a' bench.txt)" -ge 2
+          grep -q "Correct operation validated" bench.txt
           test -x "$OUT/libocerz.so"
           echo "COREMARK BENCH OK"
