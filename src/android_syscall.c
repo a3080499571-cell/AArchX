@@ -1433,6 +1433,39 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             ret_ok(cpu, (uint64_t)r);
             break;
         }
+        case 135: {            /* socketpair(domain, type, protocol, fds[2]) */
+            int sv[2];
+            int r = (int)syscall(SYS_socketpair, af_to_host((int)a[0]), (int)a[1], (int)a[2], sv);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ocerz_st(a[3], 4, (uint64_t)(uint32_t)sv[0]);
+            ocerz_st(a[3] + 4, 4, (uint64_t)(uint32_t)sv[1]);
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 105: {            /* setsockopt(fd, level, opt, val, len) */
+            int level = (int)a[1], opt = (int)a[2];
+            if (level == 0xffff /* SOL_SOCKET (Darwin) */) level = SOL_SOCKET;
+            int r = (int)syscall(SYS_setsockopt, (int)(int64_t)a[0], level, opt, guest_ptr(a[3]), (socklen_t)a[4]);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 118: {            /* getsockopt(fd, level, opt, val, lenp) */
+            int level = (int)a[1], opt = (int)a[2];
+            if (level == 0xffff) level = SOL_SOCKET;
+            socklen_t sl = (socklen_t)ocerz_ld(a[4], 4);
+            int r = (int)syscall(SYS_getsockopt, (int)(int64_t)a[0], level, opt, guest_ptr(a[3]), &sl);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ocerz_st(a[4], 4, (uint64_t)sl);
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 134: {            /* shutdown(fd, how) */
+            int r = (int)syscall(SYS_shutdown, (int)(int64_t)a[0], (int)a[1]);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
         case 360:              /* bsdthread_create(func, funarg, stack, pth, flags) */
             return android_bsdthread_create(vm, cpu, a);
         case 366:              /* bsdthread_register(pthread_start, ...) */

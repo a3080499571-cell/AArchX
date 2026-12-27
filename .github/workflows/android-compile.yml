@@ -326,6 +326,10 @@ jobs:
           "$OUT/test_sysctl2" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_sysctl2" | tee sysctl2.txt
           grep -q "exit 0" sysctl2.txt
           echo "SYSCTL2 OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_syscalls6" tests/android/test_syscalls6.c -ldl
+          "$OUT/test_syscalls6" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_syscalls6" | tee syscalls6.txt
+          grep -q "exit 0" syscalls6.txt
+          echo "SYSCALLS6 OK"
           for t in sigsusp:7 sigwait:31 pthkill:9 pthkill3:9; do
             n=${t%%:*}; want=${t##*:}
             clang -target aarch64-linux-gnu -O2 -o "$OUT/test_$n" "tests/android/test_$n.c" -ldl
