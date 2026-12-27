@@ -91,7 +91,7 @@ static int select_fat_slice(int fd, uint32_t magic, uint64_t *slice_off)
     return OCERZ_EFORMAT;
 }
 
-int ocerz_load_image(const char *path, OcerzImage *img)
+static int load_image_common(const char *path, OcerzImage *img, int dylib)
 {
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
@@ -149,14 +149,16 @@ int ocerz_load_image(const char *path, OcerzImage *img)
         close(fd);
         return OCERZ_EFORMAT;
     }
-    if (mh.filetype != MH_EXECUTE && mh.filetype != MH_DYLINKER) {
-        OCERZ_FATAL("unsupported filetype %#x (need MH_EXECUTE or MH_DYLINKER)\n",
+    if (mh.filetype != MH_EXECUTE && mh.filetype != MH_DYLINKER &&
+        !(dylib && mh.filetype == MH_DYLIB)) {
+        OCERZ_FATAL("unsupported filetype %#x (need MH_EXECUTE, MH_DYLINKER or MH_DYLIB)\n",
                     mh.filetype);
         close(fd);
         return OCERZ_EFORMAT;
     }
 
     img->is_pie = (mh.flags & MH_PIE) != 0;
+    img->filetype = (int)mh.filetype;
     img->slide = 0;
 
     uint32_t sizeofcmds = mh.sizeofcmds;
@@ -284,13 +286,26 @@ int ocerz_load_image(const char *path, OcerzImage *img)
         if (have_main) {
             entry = img->mh_gaddr + main_entryoff;
             entry_is_unixthread = 0;
-        } else {
+        } else if (!dylib) {
             OCERZ_FATAL("image has neither LC_UNIXTHREAD nor LC_MAIN entry\n");
             close(fd);
             return OCERZ_EFORMAT;
         }
+        /* a dylib has no entry point: entry stays 0 */
     }
 
+    if (dylib) {
+        /* A dylib's segments start at vmaddr 0: pick a guest region for it and slide the image there. */
+        uint64_t span = vmaddr_hi - vmaddr_lo;
+        uint64_t region = ocerz_map_anywhere(span, PROT_READ | PROT_WRITE);
+        if (region == 0) {
+            OCERZ_FATAL("cannot pick a guest region for dylib %s\n", path);
+            close(fd);
+            return OCERZ_ENOMEM;
+        }
+        img->slide = region - vmaddr_lo;
+    }
+    img->load_base = vmaddr_lo + img->slide;
     img->vmaddr_lo = vmaddr_lo + img->slide;
     img->vmaddr_hi = vmaddr_hi + img->slide;
     img->mh_gaddr += img->slide;
@@ -381,4 +396,17 @@ int ocerz_load_image(const char *path, OcerzImage *img)
               entry_is_unixthread ? "unixthread" : "lc_main",
               img->is_pie);
     return OCERZ_OK;
+}
+
+int ocerz_load_image(const char *path, OcerzImage *img)
+{
+    return load_image_common(path, img, 0);
+}
+
+int ocerz_load_dylib(const char *path, OcerzImage *img)
+{
+    int rc = load_image_common(path, img, 1);
+    if (rc == OCERZ_OK)
+        img->entry = 0;   /* a dylib has no entry point */
+    return rc;
 }
