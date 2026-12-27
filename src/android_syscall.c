@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -122,6 +123,88 @@ static int guest_mmap(OcerzVM *vm, OcerzCPU *cpu, const uint64_t a[6], uint64_t 
     return 0;
 }
 
+/* ---- files: open / stat / fstat / lstat / access ----------------------
+ * Darwin's syscall numbers and its own O_* flag values, which differ from
+ * Linux's: O_CREAT is 0x200 (Linux 0x40), O_TRUNC 0x400 (Linux 0x200),
+ * O_EXCL 0x800 (Linux 0x80), O_NONBLOCK 0x4 (Linux 0x800), O_APPEND 0x8
+ * (Linux 0x400), O_DIRECTORY 0x100000 (Linux 0x10000), O_CLOEXEC 0x1000000
+ * (Linux 0x80000).  A caller that passed Linux numbers would silently open a
+ * file read-only and not create it, so the flags are translated.
+ *
+ * struct stat is Darwin's 144-byte layout (runtime/darwin's DarwinStat):
+ *   int32 dev; uint16 mode; uint16 nlink; uint64 ino; uint32 uid; uint32 gid;
+ *   int32 rdev; uint32 pad; timespec a/m/c/birth; int64 size; int64 blocks;
+ *   int32 blksize; uint32 flags; uint32 gen; int32 lspare; int64 qspare[2]
+ * A Linux struct stat is laid out differently (inode first), so the host's is
+ * converted field by field -- never copied. */
+
+#define DARWIN_O_ACCMODE 0x0003
+#define DARWIN_O_NONBLOCK 0x0004
+#define DARWIN_O_APPEND 0x0008
+#define DARWIN_O_RDONLY 0x0000
+#define DARWIN_O_WRONLY 0x0001
+#define DARWIN_O_RDWR 0x0002
+#define DARWIN_O_NOFOLLOW 0x0100
+#define DARWIN_O_CREAT 0x0200
+#define DARWIN_O_TRUNC 0x0400
+#define DARWIN_O_EXCL 0x0800
+#define DARWIN_O_DIRECTORY 0x00100000
+#define DARWIN_O_CLOEXEC 0x01000000
+
+static int darwin_to_linux_open_flags(int d)
+{
+    int l = O_RDONLY;
+    int acc = d & DARWIN_O_ACCMODE;
+    if (acc == DARWIN_O_WRONLY) l = O_WRONLY;
+    else if (acc == DARWIN_O_RDWR) l = O_RDWR;
+    if (d & DARWIN_O_NONBLOCK) l |= O_NONBLOCK;
+    if (d & DARWIN_O_APPEND) l |= O_APPEND;
+    if (d & DARWIN_O_CREAT) l |= O_CREAT;
+    if (d & DARWIN_O_TRUNC) l |= O_TRUNC;
+    if (d & DARWIN_O_EXCL) l |= O_EXCL;
+    if (d & DARWIN_O_NOFOLLOW) l |= O_NOFOLLOW;
+    if (d & DARWIN_O_DIRECTORY) l |= O_DIRECTORY;
+    if (d & DARWIN_O_CLOEXEC) l |= O_CLOEXEC;
+    return l;
+}
+
+/* Write a Linux struct stat into the guest's 144-byte Darwin one. */
+static void write_darwin_stat(uint64_t gaddr, const struct stat *st)
+{
+    uint8_t b[144];
+    memset(b, 0, sizeof b);
+    int32_t dev = (int32_t)st->st_dev;
+    uint16_t mode = (uint16_t)st->st_mode;
+    uint16_t nlink = (uint16_t)st->st_nlink;
+    uint64_t ino = (uint64_t)st->st_ino;
+    uint32_t uid = (uint32_t)st->st_uid;
+    uint32_t gid = (uint32_t)st->st_gid;
+    int32_t rdev = (int32_t)st->st_rdev;
+    memcpy(b + 0, &dev, 4);
+    memcpy(b + 4, &mode, 2);
+    memcpy(b + 6, &nlink, 2);
+    memcpy(b + 8, &ino, 8);
+    memcpy(b + 16, &uid, 4);
+    memcpy(b + 20, &gid, 4);
+    memcpy(b + 24, &rdev, 4);
+    /* atimespec at 32, mtimespec 48, ctimespec 64, birthtimespec 80 (int64 sec, int64 nsec) */
+    struct { int64_t sec, nsec; } times[4] = {
+        { (int64_t)st->st_atim.tv_sec, (int64_t)st->st_atim.tv_nsec },
+        { (int64_t)st->st_mtim.tv_sec, (int64_t)st->st_mtim.tv_nsec },
+        { (int64_t)st->st_ctim.tv_sec, (int64_t)st->st_ctim.tv_nsec },
+        { (int64_t)st->st_ctim.tv_sec, (int64_t)st->st_ctim.tv_nsec },   /* birth = ctime */
+    };
+    memcpy(b + 32, times, sizeof times);
+    int64_t size = (int64_t)st->st_size;
+    memcpy(b + 96, &size, 8);
+    int64_t blocks = (int64_t)st->st_blocks;
+    memcpy(b + 104, &blocks, 8);
+    int32_t blksize = (int32_t)st->st_blksize;
+    memcpy(b + 112, &blksize, 4);
+    for (int i = 0; i < 144; i++)
+        ocerz_st(gaddr + (uint64_t)i, 1, b[i]);
+}
+
 int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
 {
     uint64_t rax = cpu->gpr[OCERZ_RAX];
@@ -179,6 +262,72 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             break;
         }
         case 75:               /* madvise(addr, len, advice) */
+            ret_ok(cpu, 0);
+            break;
+        case 5: {              /* open(path, flags, mode) */
+            const char *path = (const char *)guest_ptr(a[0]);
+            int flags = darwin_to_linux_open_flags((int)a[1]);
+            int r = (int)syscall(SYS_openat, AT_FDCWD, path, flags, (mode_t)a[2]);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, (uint64_t)r);
+            break;
+        }
+        case 188:              /* stat(path, buf) */
+        case 190: {            /* lstat(path, buf)  -- aarch64 Linux has only newfstatat */
+            const char *path = (const char *)guest_ptr(a[0]);
+            struct stat st;
+            long r = syscall(SYS_newfstatat, AT_FDCWD, path, &st,
+                             num == 190 ? AT_SYMLINK_NOFOLLOW : 0);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            write_darwin_stat(a[1], &st);
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 189: {            /* fstat(fd, buf) */
+            struct stat st;
+            int r = (int)syscall(SYS_fstat, (int)(int64_t)a[0], &st);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            write_darwin_stat(a[1], &st);
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 33: {             /* access(path, mode) */
+            const char *path = (const char *)guest_ptr(a[0]);
+            int r = (int)syscall(SYS_faccessat, AT_FDCWD, path, (int)a[1], 0);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 46:               /* sigaction: recorded only (no guest signal delivery yet) */
+            ret_ok(cpu, 0);
+            break;
+        case 48: {             /* sigprocmask(how, set, oset): the guest's mask word in the cpu */
+            if (a[2]) {
+                uint32_t old = (uint32_t)(cpu->sig_mask & 0xffffffffu);
+                ocerz_st(a[2], 4, (uint64_t)old);
+            }
+            if (a[1]) {
+                uint32_t v = (uint32_t)ocerz_ld(a[1], 4);
+                if ((int)a[0] == 1) cpu->sig_mask |= v;            /* SIG_BLOCK */
+                else if ((int)a[0] == 2) cpu->sig_mask &= ~(uint64_t)v;  /* SIG_UNBLOCK */
+                else cpu->sig_mask = v;                             /* SIG_SETMASK */
+            }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 53: {             /* sigaltstack(ss, oss): remember the guest's alternate stack */
+            if (a[1]) {
+                ocerz_st(a[1], 8, 0);
+                ocerz_st(a[1] + 8, 8, 0);
+            }
+            if (a[0]) {
+                cpu->sig_altstack_sp = ocerz_ld(a[0], 8);
+                cpu->sig_altstack_size = ocerz_ld(a[0] + 8, 8);
+            }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 37:               /* kill(pid, sig): nothing to deliver to yet */
             ret_ok(cpu, 0);
             break;
         case 360:              /* bsdthread_create(func, funarg, stack, pth, flags) */
