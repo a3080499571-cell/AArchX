@@ -48,6 +48,8 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -c tests/android/src/host_va1_stub.s -o out/host_va1_stub.o
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_va1 tests/android/test_va1.c out/host_va1_stub.o -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_class tests/android/test_objc_class.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_super tests/android/test_objc_super.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_stret tests/android/test_objc_stret.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_mmapfile tests/android/test_mmapfile.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_dirent tests/android/test_dirent.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_socket tests/android/test_socket.c -ldl
@@ -88,6 +90,8 @@ jobs:
             out/test_vararg
             out/test_va1
             out/test_objc_class
+            out/test_objc_super
+            out/test_objc_stret
             out/test_mmapfile
             out/test_dirent
             out/test_socket
@@ -106,6 +110,8 @@ jobs:
             tests/android/data/x86_vararg
             tests/android/data/x86_va1
             tests/android/data/x86_objc_class
+            tests/android/data/x86_objc_super
+            tests/android/data/x86_objc_stret
             tests/android/data/x86_mmapfile
             tests/android/data/x86_dirent
             tests/android/data/x86_socket
@@ -230,4 +236,12 @@ jobs:
           "$OUT/test_socket" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_socket" | tee socket.txt
           grep -q "exit 1" socket.txt
           echo "SOCKET OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_objc_super" tests/android/test_objc_super.c -ldl
+          "$OUT/test_objc_super" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_objc_super" | tee objc_super.txt
+          grep -q "\[exit code 0\] want 0" objc_super.txt
+          echo "OBJC SUPER OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_objc_stret" tests/android/test_objc_stret.c -ldl
+          "$OUT/test_objc_stret" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_objc_stret" | tee objc_stret.txt
+          grep -q "\[exit code 11\] want 11" objc_stret.txt
+          echo "OBJC STRET OK"
           echo "OBJC CLASS OK"
