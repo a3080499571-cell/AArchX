@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -851,6 +852,35 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             }
             if (r < 0) { ret_err(cpu, errno); break; }
             ret_ok(cpu, (uint64_t)r);
+            break;
+        }
+        case 230: {            /* poll(fds, nfds, timeout) -- Darwin pollfd {int fd; short events; short revents} */
+            if (a[1] > 1024) { ret_err(cpu, EINVAL); break; }
+            struct pollfd pfds[1024];
+            uint32_t n = (uint32_t)a[1];
+            for (uint32_t i = 0; i < n; i++) {
+                pfds[i].fd = (int)ocerz_ld(a[0] + (uint64_t)i * 8, 4);
+                pfds[i].events = (short)ocerz_ld(a[0] + (uint64_t)i * 8 + 4, 2);
+                pfds[i].revents = 0;
+            }
+            int r = poll(n ? pfds : NULL, n, (int)a[2]);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            for (uint32_t i = 0; i < n; i++)
+                ocerz_st(a[0] + (uint64_t)i * 8 + 6, 2, (uint64_t)(uint16_t)pfds[i].revents);
+            ret_ok(cpu, (uint64_t)r);
+            break;
+        }
+        case 327: {            /* issetugid() */
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 326: {            /* __getcwd(buf, size) -- Darwin's getcwd syscall */
+            char cwd[1024];
+            if (!getcwd(cwd, sizeof cwd)) { ret_err(cpu, errno); break; }
+            size_t len = strlen(cwd) + 1;
+            if (len > a[1]) { ret_err(cpu, ERANGE); break; }
+            memcpy(guest_ptr(a[0]), cwd, len);
+            ret_ok(cpu, 0);
             break;
         }
         case 54: {             /* ioctl(fd, req, arg) -- pass through the common tty ones */
