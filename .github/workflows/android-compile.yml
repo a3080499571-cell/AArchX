@@ -54,6 +54,10 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_dirent tests/android/test_dirent.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_socket tests/android/test_socket.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_sig tests/android/test_sig.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_sigsusp tests/android/test_sigsusp.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_sigwait tests/android/test_sigwait.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_pthkill tests/android/test_pthkill.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_pthkill3 tests/android/test_pthkill3.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_block tests/android/test_block.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_rebase_dylib tests/android/test_rebase_dylib.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_chained tests/android/test_chained.c -ldl
@@ -101,6 +105,10 @@ jobs:
             out/test_dirent
             out/test_socket
             out/test_sig
+            out/test_sigsusp
+            out/test_sigwait
+            out/test_pthkill
+            out/test_pthkill3
             out/test_block
             out/test_rebase_dylib
             out/test_chained
@@ -126,6 +134,10 @@ jobs:
             tests/android/data/x86_dirent
             tests/android/data/x86_socket
             tests/android/data/x86_sig
+            tests/android/data/x86_sigsusp
+            tests/android/data/x86_sigwait
+            tests/android/data/x86_pthkill
+            tests/android/data/x86_pthkill3
             tests/android/data/x86_block
             tests/android/data/rebase_dylib
             tests/android/data/chained
@@ -255,6 +267,13 @@ jobs:
           "$OUT/test_sig" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_sig" | tee sig.txt
           grep -q "exit 42" sig.txt
           echo "SIG OK"
+          for t in sigsusp:7 sigwait:31 pthkill:9 pthkill3:9; do
+            n=${t%%:*}; want=${t##*:}
+            clang -target aarch64-linux-gnu -O2 -o "$OUT/test_$n" "tests/android/test_$n.c" -ldl
+            "$OUT/test_$n" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_$n" | tee "$n.txt"
+            grep -q "exit $want" "$n.txt"
+            echo "SIG-$n OK"
+          done
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_objc_super" tests/android/test_objc_super.c -ldl
           "$OUT/test_objc_super" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_objc_super" | tee objc_super.txt
           grep -q "\[exit code 0\] want 0" objc_super.txt
