@@ -187,9 +187,16 @@ int ocerz_android_run(const char *path, int argc, char **argv, char **envp)
         if (nd > 0)
             fprintf(stderr, "ocerz: %d dylibs loaded from %s\n", nd, path);
     }
+    {
+        int on = ocerz_android_objc_register();
+        if (on >= 0)
+            fprintf(stderr, "ocerz: objc msgSend bridge entry %d\n", on);
+    }
     /* Bind imports before the ObjC class registrar: a guest class's superclass
        and metaclass slots in __objc_data are filled by the bind pass and must
-       already point at host class objects. */
+       already point at host class objects.  The dynamic ObjC bridge entries
+       (msgSend / super / super2 / stret) are registered just above, so the
+       guest's imports of them bind to the dynamic entries. */
     {
         int unknown = 0;
         int n = ocerz_android_bind_imports(path, &unknown);
@@ -197,9 +204,6 @@ int ocerz_android_run(const char *path, int argc, char **argv, char **envp)
             fprintf(stderr, "ocerz: bound %d imports, %d unknown\n", n, unknown);
     }
     {
-        int on = ocerz_android_objc_register();
-        if (on >= 0)
-            fprintf(stderr, "ocerz: objc msgSend bridge entry %d\n", on);
         int nc = ocerz_android_objc_register_classes(path, g_vm.image.slide);
         if (nc > 0)
             fprintf(stderr, "ocerz: objc classes registered: %d\n", nc);
