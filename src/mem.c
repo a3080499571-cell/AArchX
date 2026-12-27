@@ -1541,11 +1541,15 @@ int ocerz_mem_init_identity(uint64_t size)
 static int identity_arena(void *p, uint64_t size)
 {
     uint64_t lo = (uint64_t)(uintptr_t)p;
+#if defined(__APPLE__)
+    /* macOS keeps a low shadow (ocerz_low_base): an arena below its limit would need it.  Android has none, so
+       an identity arena can sit at the image's own 0x100000000. */
     if (lo < OCERZ_LOW_LIMIT) {
         OCERZ_FATAL("identity arena landed at %#llx, below the low-shadow limit\n",
                     (unsigned long long)lo);
         return OCERZ_ENOMEM;
     }
+#endif
     ocerz_guest_base = 0;
     ocerz_arena_lo = lo;
     ocerz_arena_hi = lo + size;
