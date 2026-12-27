@@ -37,6 +37,7 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_bulk tests/android/test_bulk.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc tests/android/test_objc.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_fe tests/android/test_objc_fe.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_cls tests/android/test_objc_cls.c -ldl
 
       - name: Inspect the shared library
         run: |
@@ -65,6 +66,7 @@ jobs:
             out/test_bulk
             out/test_objc
             out/test_objc_fe
+            out/test_objc_cls
             tests/android/data/x86_add3
             tests/android/data/x86_hello
             tests/android/data/x86_thr
@@ -72,6 +74,7 @@ jobs:
             tests/android/data/x86_bridge2
             tests/android/data/x86_imp
             tests/android/data/x86_objc
+            tests/android/data/x86_objc_cls
 
   linux-arm-run:
     runs-on: ubuntu-24.04-arm
@@ -140,3 +143,7 @@ jobs:
           "$OUT/test_objc_fe" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_objc" | tee objc_fe.txt
           grep -q "exit code 14" objc_fe.txt
           echo "OBJC FE OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_objc_cls" tests/android/test_objc_cls.c -ldl
+          "$OUT/test_objc_cls" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_objc_cls" | tee objc_cls.txt
+          grep -q "exit code 8" objc_cls.txt
+          echo "OBJC CLS OK"
