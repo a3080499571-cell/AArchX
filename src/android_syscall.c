@@ -29,6 +29,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/select.h>
+#include <sys/resource.h>
 #include <netinet/in.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -851,6 +852,75 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             } else {
                 r = syscall(SYS_fcntl, (int)(int64_t)a[0], cmd, a[2]);
             }
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, (uint64_t)r);
+            break;
+        }
+        case 194: {            /* getrlimit(which, rl) -- Darwin resource numbers differ from Linux */
+            struct rlimit rl;
+            int which = (int)(int64_t)a[0];
+            int lw = which == 4 ? RLIMIT_CORE : which == 5 ? RLIMIT_CPU :
+                     which == 1 ? RLIMIT_FSIZE : which == 2 ? RLIMIT_DATA : which == 3 ? RLIMIT_STACK :
+                     which == 6 ? RLIMIT_RSS : which == 7 ? RLIMIT_NPROC : which == 8 ? RLIMIT_NOFILE :
+                     which == 9 ? RLIMIT_MEMLOCK : which == 0 ? RLIMIT_CPU : -1;
+            if (lw < 0 || getrlimit(lw, &rl) < 0) { ret_err(cpu, errno); break; }
+            ocerz_st(a[1], 8, (uint64_t)rl.rlim_cur);
+            ocerz_st(a[1] + 8, 8, (uint64_t)rl.rlim_max);
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 195: {            /* setrlimit(which, rl) */
+            struct rlimit rl;
+            int which = (int)(int64_t)a[0];
+            int lw = which == 4 ? RLIMIT_CORE : which == 5 ? RLIMIT_CPU :
+                     which == 1 ? RLIMIT_FSIZE : which == 2 ? RLIMIT_DATA : which == 3 ? RLIMIT_STACK :
+                     which == 6 ? RLIMIT_RSS : which == 7 ? RLIMIT_NPROC : which == 8 ? RLIMIT_NOFILE :
+                     which == 9 ? RLIMIT_MEMLOCK : which == 0 ? RLIMIT_CPU : -1;
+            if (lw < 0) { ret_err(cpu, EINVAL); break; }
+            rl.rlim_cur = (rlim_t)ocerz_ld(a[1], 8);
+            rl.rlim_max = (rlim_t)ocerz_ld(a[1] + 8, 8);
+            if (setrlimit(lw, &rl) < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 201: {            /* ftruncate(fd, len) */
+            int r = (int)syscall(SYS_ftruncate, (int)(int64_t)a[0], (off_t)a[1]);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 128: {            /* rename(old, new) */
+            const char *o = (const char *)guest_ptr(a[0]);
+            const char *n = (const char *)guest_ptr(a[1]);
+            if (rename(o, n) < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 15: {             /* chmod(path, mode) */
+            int r = (int)syscall(SYS_fchmodat, AT_FDCWD, (const char *)guest_ptr(a[0]), (mode_t)a[1], 0);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 60: {             /* umask(mask) */
+            mode_t m = umask((mode_t)a[0]);
+            ret_ok(cpu, (uint64_t)m);
+            break;
+        }
+        case 95: {             /* fsync(fd) */
+            int r = (int)syscall(SYS_fsync, (int)(int64_t)a[0]);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 153: {            /* pread(fd, buf, n, off) */
+            ssize_t r = (ssize_t)syscall(SYS_pread64, (int)(int64_t)a[0], guest_ptr(a[1]), (size_t)a[2], (off_t)a[3]);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, (uint64_t)r);
+            break;
+        }
+        case 154: {            /* pwrite(fd, buf, n, off) */
+            ssize_t r = (ssize_t)syscall(SYS_pwrite64, (int)(int64_t)a[0], guest_ptr(a[1]), (size_t)a[2], (off_t)a[3]);
             if (r < 0) { ret_err(cpu, errno); break; }
             ret_ok(cpu, (uint64_t)r);
             break;
