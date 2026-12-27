@@ -161,9 +161,10 @@ int ocerz_android_objc_register(void)
 {
     if (!host_ready())
         return -1;
-    int n = ocerz_android_bridge_lookup("_objc_msgSend");
-    if (n >= 0)
-        return n;
+    /* Always call: when the runtime has already registered _objc_msgSend as a plain function
+       (its symbol table is registered in full before a run), this upgrades that entry into the
+       dynamic one.  Returning early on the lookup was a bug: the guest kept the generic
+       signature and ObjC messages with arguments or a float result came out wrong. */
     return ocerz_android_bridge_register_msgsend("_objc_msgSend");
 }
 
