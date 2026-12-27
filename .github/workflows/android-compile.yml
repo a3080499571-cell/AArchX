@@ -53,6 +53,7 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_mmapfile tests/android/test_mmapfile.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_dirent tests/android/test_dirent.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_socket tests/android/test_socket.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_sig tests/android/test_sig.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_block tests/android/test_block.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_rebase_dylib tests/android/test_rebase_dylib.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_chained tests/android/test_chained.c -ldl
@@ -99,6 +100,7 @@ jobs:
             out/test_mmapfile
             out/test_dirent
             out/test_socket
+            out/test_sig
             out/test_block
             out/test_rebase_dylib
             out/test_chained
@@ -123,6 +125,7 @@ jobs:
             tests/android/data/x86_mmapfile
             tests/android/data/x86_dirent
             tests/android/data/x86_socket
+            tests/android/data/x86_sig
             tests/android/data/x86_block
             tests/android/data/rebase_dylib
             tests/android/data/chained
@@ -248,6 +251,10 @@ jobs:
           "$OUT/test_socket" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_socket" | tee socket.txt
           grep -q "exit 1" socket.txt
           echo "SOCKET OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_sig" tests/android/test_sig.c -ldl
+          "$OUT/test_sig" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_sig" | tee sig.txt
+          grep -q "exit 42" sig.txt
+          echo "SIG OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_objc_super" tests/android/test_objc_super.c -ldl
           "$OUT/test_objc_super" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_objc_super" | tee objc_super.txt
           grep -q "\[exit code 0\] want 0" objc_super.txt
