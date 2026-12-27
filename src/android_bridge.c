@@ -46,6 +46,7 @@ struct android_bridge_entry {
     int have_sig;
     int objc_kind;       /* 0 none; 1 msgSend; 2 msgSendSuper; 3 msgSendSuper2; 4 msgSend_stret */
     int variadic;        /* 0 none, 1 one trailing int, 2 printf-style (format drives), 3 scanf-style (pointers) */
+    int block_kind;      /* 0 none; 1 invoke trampoline, 2 _Block_copy/_objc_retainBlock, 3 _Block_object_assign */
 };
 
 static struct android_bridge_entry *g_entries;
@@ -94,6 +95,14 @@ int ocerz_android_bridge_register_named(const char *name, const void *fn, const 
     e->notation = strdup(notation);
     e->name = name ? strdup(name) : NULL;
     e->have_sig = 1;
+    /* The guest's block runtime functions are answered in blocks.c.  The host function and
+       its signature stay in the entry (blocks.c calls it), but a guest call is sent to the
+       Android block bridge instead of calling the host function with a guest stack block
+       whose x86 helpers it would run as arm64 code. */
+    if (name && (!strcmp(name, "__Block_copy") || !strcmp(name, "_objc_retainBlock")))
+        e->block_kind = 2;
+    else if (name && !strcmp(name, "__Block_object_assign"))
+        e->block_kind = 3;
     return g_entries_n++;
 }
 
@@ -127,6 +136,53 @@ int ocerz_android_bridge_register_objc(const char *name, int kind)
     e->name = name ? strdup(name) : NULL;
     e->objc_kind = kind;
     return g_entries_n++;
+}
+
+/* The Android block bridge's own entries (blocks.c answers them).  `kind` is
+   the block_kind above: 1 the invoke trampoline a native block's guest view
+   calls, 2 _Block_copy / _objc_retainBlock, 3 _Block_object_assign. */
+int ocerz_block_android_invoke(OcerzCPU *cpu);
+int ocerz_block_android_copy(OcerzCPU *cpu);
+int ocerz_block_android_object_assign(OcerzCPU *cpu);
+
+int ocerz_android_bridge_register_block(const char *name, int kind)
+{
+    if (entries_reserve() != 0)
+        return -1;
+    struct android_bridge_entry *e = &g_entries[g_entries_n];
+    memset(e, 0, sizeof *e);
+    e->name = name ? strdup(name) : NULL;
+    e->block_kind = kind;
+    return g_entries_n++;
+}
+
+/* A guest stub for the block-invoke entry (block_kind 1): the same 16 bytes as
+   an import stub, in a page of its own.  The invoke word of a native block's
+   guest view holds its guest address; the guest's call reaches
+   ocerz_android_bridge_call, which runs ocerz_block_invoke_trap. */
+uint64_t ocerz_android_block_trampoline(void)
+{
+    static int entry = -1;
+    static uint64_t page;
+    if (entry < 0) {
+        entry = ocerz_android_bridge_register_block(NULL, 1);
+        if (entry < 0)
+            return 0;
+    }
+    if (!page) {
+        page = ocerz_map_anywhere(0x1000, 7 /* RWX */);
+        if (!page)
+            return 0;
+        uint8_t *p = (uint8_t *)ocerz_g2h(page);
+        memset(p, 0x90, 16);
+        p[0] = 0xb8;                              /* mov eax, imm32 */
+        uint32_t v = (uint32_t)((3u << 24) | (uint32_t)entry);
+        memcpy(p + 1, &v, 4);
+        p[5] = 0x0f;                              /* syscall */
+        p[6] = 0x05;
+        p[7] = 0xc3;                              /* ret */
+    }
+    return page;
 }
 
 /* ---- data symbols -------------------------------------------------------
@@ -342,6 +398,14 @@ int ocerz_android_bridge_call(int number, OcerzCPU *cpu)
     struct android_bridge_entry *e = &g_entries[number];
     if (e->objc_kind)
         return ocerz_android_objc_msgsend_kind(cpu, e->objc_kind);
+    if (e->block_kind) {
+        switch (e->block_kind) {
+        case 1: return ocerz_block_android_invoke(cpu);
+        case 2: return ocerz_block_android_copy(cpu);
+        case 3: return ocerz_block_android_object_assign(cpu);
+        default: return OCERZ_EUNSUP;
+        }
+    }
     if (!e->have_sig || !e->fn)
         return OCERZ_EUNSUP;
 

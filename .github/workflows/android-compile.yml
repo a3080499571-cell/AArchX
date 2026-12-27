@@ -53,6 +53,7 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_mmapfile tests/android/test_mmapfile.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_dirent tests/android/test_dirent.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_socket tests/android/test_socket.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_block tests/android/test_block.c -ldl
 
       - name: Inspect the shared library
         run: |
@@ -95,6 +96,7 @@ jobs:
             out/test_mmapfile
             out/test_dirent
             out/test_socket
+            out/test_block
             tests/android/data/x86_add3
             tests/android/data/x86_hello
             tests/android/data/x86_thr
@@ -115,6 +117,7 @@ jobs:
             tests/android/data/x86_mmapfile
             tests/android/data/x86_dirent
             tests/android/data/x86_socket
+            tests/android/data/x86_block
 
   linux-arm-run:
     runs-on: ubuntu-24.04-arm
@@ -244,4 +247,8 @@ jobs:
           "$OUT/test_objc_stret" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_objc_stret" | tee objc_stret.txt
           grep -q "\[exit code 11\] want 11" objc_stret.txt
           echo "OBJC STRET OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_block" tests/android/test_block.c -ldl
+          "$OUT/test_block" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_block" | tee block.txt
+          grep -q "BLOCK OK" block.txt
+          echo "BLOCK OK"
           echo "OBJC CLASS OK"

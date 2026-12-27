@@ -90,7 +90,9 @@
 #include "ocerz/vdylib.h"
 #include "ocerz/vm.h"
 
+#if defined(__APPLE__)
 #include <Block.h>
+#endif
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -114,9 +116,113 @@
 #define BLK_BUCKETS 1024
 #define BLK_MAX_SIZE (1u << 24)
 
+#if defined(__APPLE__)
 extern void *_NSConcreteMallocBlock[32];
 extern const char *_Block_signature(void *block);
 extern bool _Block_tryRetain(const void *block);
+#else
+/* ---- Android ----------------------------------------------------------------
+   There is no libclosure here: the block runtime functions are the host's
+   (Machlator's Darwin layer, or a test driver), registered by name in the
+   Android bridge table, and the three block classes are host data symbols.
+   Every call below goes through the bridge, so a block made on one side is a
+   well-formed block on the other exactly as on macOS. */
+int ocerz_android_bridge_lookup(const char *name);
+const void *ocerz_android_bridge_fn(int number);
+const void *ocerz_android_bridge_lookup_data(const char *name);
+uint64_t ocerz_android_block_trampoline(void);
+int ocerz_android_objc_notation(const char *encoding, char *out, size_t outlen, int *nargs);
+
+/* Call a host function from the bridge table under `notation`.  The arguments
+   are passed as L (64-bit unsigned), not p: they are host addresses already
+   (blk_host() converted them), and p would convert them a second time when
+   guest_base is not zero.  The integer result comes back in rax. */
+static int blk_android_host_call(const char *name, const char *notation, uint64_t a0, uint64_t a1,
+                                 uint64_t a2, uint64_t *out)
+{
+    int n = ocerz_android_bridge_lookup(name);
+    if (n < 0)
+        return 0;
+    const void *fn = ocerz_android_bridge_fn(n);
+    OcerzAbiSig sig;
+    if (!fn || ocerz_abi_parse(notation, &sig) != 0)
+        return 0;
+    /* ocerz_abi_perform ends by popping the return address off the guest stack
+       (ocerz_ld(rsp, 8)), so the temporary cpu needs a readable stack, not 0. */
+    static uint64_t call_stack[16];
+    OcerzCPU cpu;
+    memset(&cpu, 0, sizeof cpu);
+    cpu.gpr[OCERZ_RDI] = a0;
+    cpu.gpr[OCERZ_RSI] = a1;
+    cpu.gpr[OCERZ_RDX] = a2;
+    cpu.gpr[OCERZ_RSP] = (uint64_t)(uintptr_t)&call_stack[8];
+    if (ocerz_abi_perform(&sig, fn, &cpu) != OCERZ_STEP_OK)
+        return 0;
+    if (out)
+        *out = cpu.gpr[OCERZ_RAX];
+    return 1;
+}
+
+static void *blk_copy_host(const void *b)
+{
+    uint64_t r = 0;
+    if (!b)
+        return NULL;
+    if (!blk_android_host_call("__Block_copy", "L(L)", (uint64_t)(uintptr_t)b, 0, 0, &r)) {
+        fprintf(stderr, "ocerz: blocks: no host __Block_copy is registered\n");
+        return NULL;
+    }
+    return (void *)(uintptr_t)r;
+}
+
+static void blk_release_host(const void *b)
+{
+    if (b)
+        blk_android_host_call("__Block_release", "v(L)", (uint64_t)(uintptr_t)b, 0, 0, NULL);
+}
+
+static void blk_object_assign_host(void *dst, const void *src, int flags)
+{
+    blk_android_host_call("__Block_object_assign", "v(LLi)", (uint64_t)(uintptr_t)dst,
+                          (uint64_t)(uintptr_t)src, (uint64_t)(uint32_t)flags, NULL);
+}
+
+/* libclosure's _Block_tryRetain: raise the count by 2 unless the block is
+   already deallocating or its count has reached zero. */
+static bool blk_try_retain_host(const void *block)
+{
+    struct { void *isa; _Atomic int32_t flags; } *b = (void *)(uintptr_t)block;
+    for (;;) {
+        int32_t f = atomic_load(&b->flags);
+        int32_t c = f & BLK_REFCOUNT_MASK;
+        if ((f & BLK_DEALLOCATING) || c == 0 || c >= BLK_REFCOUNT_MASK)
+            return false;
+        if (atomic_compare_exchange_weak(&b->flags, &f, f + 2))
+            return true;
+    }
+}
+
+static void *blk_class(const char *name)
+{
+    return (void *)ocerz_android_bridge_lookup_data(name);
+}
+
+static void *blk_autorelease_host(void *b)
+{
+    uint64_t r = 0;
+    if (!blk_android_host_call("_objc_autorelease", "L(L)", (uint64_t)(uintptr_t)b, 0, 0, &r))
+        return b;
+    return (void *)(uintptr_t)r;
+}
+
+#define _Block_copy(b) blk_copy_host((const void *)(b))
+#define _Block_release(b) blk_release_host((const void *)(b))
+#define _Block_object_assign(d, s, f) blk_object_assign_host((void *)(d), (const void *)(s), (int)(f))
+#define _Block_tryRetain(b) blk_try_retain_host((const void *)(b))
+#define _NSConcreteStackBlock blk_class("__NSConcreteStackBlock")
+#define _NSConcreteMallocBlock blk_class("__NSConcreteMallocBlock")
+#define _NSConcreteGlobalBlock blk_class("__NSConcreteGlobalBlock")
+#endif
 
 typedef struct BlkLayout {
     void *isa;
@@ -241,7 +347,11 @@ static uint64_t blk_thunk(void)
 {
     uint64_t t = atomic_load(&g_blk_thunk);
     if (!t) {
+#if defined(__APPLE__)
         t = ocerz_vdylib_trampoline(OCERZ_VDYLIB_TRAMP_BLOCK_INVOKE);
+#else
+        t = ocerz_android_block_trampoline();
+#endif
         if (t)
             atomic_store(&g_blk_thunk, t);
     }
@@ -257,8 +367,13 @@ static int blk_is_view(const BlkLayout *b)
 static const char *blk_signature(const BlkLayout *b, int guest)
 {
     int32_t flags = b->flags;
-    if (!guest && (flags & BLK_SMALL_DESCRIPTOR))
+    if (!guest && (flags & BLK_SMALL_DESCRIPTOR)) {
+#if defined(__APPLE__)
         return _Block_signature((void *)b);
+#else
+        return NULL;   /* no x86_64 or host compiler here emits a relative descriptor */
+#endif
+    }
     if (!(flags & BLK_HAS_SIGNATURE) || !b->desc)
         return NULL;
     const uint64_t *d = guest ? ocerz_g2h((uint64_t)(uintptr_t)b->desc) : b->desc;
@@ -351,8 +466,15 @@ int ocerz_block_invoke_notation(const char *encoding, const char *declared, char
     out[0] = '\0';
     if (encoding) {
         int nargs = 0;
+#if defined(__APPLE__)
         if (ocerz_objc_notation(encoding, out, outlen, &nargs, NULL, NULL) != OCERZ_OBJC_OK)
             return OCERZ_EUNSUP;
+#else
+        /* the ObjC encoding -> notation parser that the Android ObjC bridge uses
+           (android_objc_enc.c); objcbridge.c is not built there */
+        if (ocerz_android_objc_notation(encoding, out, outlen, &nargs) != 0)
+            return OCERZ_EUNSUP;
+#endif
     } else if (declared && *declared) {
         if (blk_insert_self(declared, out, outlen) != OCERZ_OK)
             return OCERZ_EFORMAT;
@@ -650,6 +772,7 @@ void ocerz_block_release(uint64_t block)
 
 static void blk_autorelease(uint64_t block)
 {
+#if defined(__APPLE__)
     static void *(*autorelease)(void *);
     static _Atomic int looked;
     if (!atomic_load(&looked)) {
@@ -658,6 +781,9 @@ static void blk_autorelease(uint64_t block)
     }
     if (autorelease)
         autorelease((void *)(uintptr_t)block);
+#else
+    blk_autorelease_host((void *)(uintptr_t)block);
+#endif
 }
 
 int ocerz_block_result_to_guest(uint64_t nblock, const char *declared, int borrowed, uint64_t *out)
@@ -857,7 +983,10 @@ static void blk_return(OcerzCPU *cpu, uint64_t rax)
 
 static int blk_settle(struct OcerzVM *vm, OcerzCPU *cpu)
 {
-    if (ocerz_peek_pending_async_sig() || (cpu->sig_pending & ~cpu->sig_mask))
+    /* vm is NULL when the Android bridge entry (not the macOS vdylib trap) runs the call:
+       the caller has no VM pointer there, and the pending signals are delivered on the
+       next VM step anyway. */
+    if (vm && (ocerz_peek_pending_async_sig() || (cpu->sig_pending & ~cpu->sig_mask)))
         ocerz_guest_deliver_pending(vm, cpu);
     return OCERZ_STEP_OK;
 }
@@ -904,11 +1033,59 @@ int ocerz_block_invoke_trap(struct OcerzVM *vm, OcerzCPU *cpu)
     if (d->dead)
         blk_dead_call("a native block handed to guest code", d);
 
+#if defined(__APPLE__)
     struct OcerzBridgeFrame outer;
     ocerz_bridge_raise(&outer, OCERZ_BRIDGE_LIBSYSTEM, "(native block)", d->notation, n->invoke);
     int rc = ocerz_abi_perform_borrowed(&d->sig, n->invoke, cpu);
     ocerz_bridge_lower(&outer);
+#else
+    int rc = ocerz_abi_perform_borrowed(&d->sig, n->invoke, cpu);
+#endif
     if (rc != OCERZ_STEP_OK)
         return rc;
     return blk_settle(vm, cpu);
 }
+
+#if !defined(__APPLE__)
+/* The Android bridge's block entries (android_bridge.c dispatches block_kind to
+   these).  They run inside the syscall stub `mov eax,entry; syscall; ret`: the
+   stub's ret returns to the guest, so rip and rsp are left as the syscall
+   found them.  ocerz_block_invoke_trap (written for the macOS vdylib trap) lets
+   ocerz_abi_perform_borrowed pop the return address; save and restore around it. */
+int ocerz_block_android_invoke(OcerzCPU *cpu)
+{
+    uint64_t saved_rip = cpu->rip;
+    uint64_t saved_rsp = cpu->gpr[OCERZ_RSP];
+    int rc = ocerz_block_invoke_trap(NULL, cpu);
+    cpu->rip = saved_rip;
+    cpu->gpr[OCERZ_RSP] = saved_rsp;
+    return rc;
+}
+
+int ocerz_block_android_copy(OcerzCPU *cpu)
+{
+    cpu->gpr[OCERZ_RAX] = ocerz_block_copy_guest(cpu->gpr[OCERZ_RDI]);
+    return OCERZ_STEP_OK;
+}
+
+int ocerz_block_android_object_assign(OcerzCPU *cpu)
+{
+    uint64_t dst = cpu->gpr[OCERZ_RDI];
+    uint64_t src = cpu->gpr[OCERZ_RSI];
+    int flags = (int)(uint32_t)cpu->gpr[OCERZ_RDX];
+    switch (flags & BLK_ALL_COPY_DISPOSE_FLAGS) {
+    case BLK_FIELD_IS_BLOCK:
+        ocerz_st(dst, 8, ocerz_block_copy_guest(src));
+        break;
+    case BLK_FIELD_IS_BYREF:
+    case BLK_FIELD_IS_BYREF | BLK_FIELD_IS_WEAK:
+        ocerz_st(dst, 8, blk_byref_copy(src, flags));
+        break;
+    default:
+        blk_object_assign_host(ocerz_g2h(dst), src ? ocerz_g2h(src) : NULL, flags);
+        break;
+    }
+    cpu->gpr[OCERZ_RAX] = 0;
+    return OCERZ_STEP_OK;
+}
+#endif
