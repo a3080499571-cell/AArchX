@@ -1386,6 +1386,7 @@ static uint32_t g_tc_nbytes;
 static int g_tc_dbar;
 static int g_tc_rec;
 static int g_tc_learned;
+static int g_blk_flipped;   /* decode folded a jcc (flip): edge shapes differ, no handoff */
 /* the block being translated is an m32 trap's: `jmp [slot]` (m32_trap_slot), whose fast call has no fallback that
  * jumps to the trap again */
 static int g_trap_block;
@@ -6728,6 +6729,16 @@ static int emit_plain_mem_fast(A64Buf *b, const X86Insn *insn, const X86Operand 
             ACC_AT(JTA, 0);
             return 1;
         }
+        /* A plain access off one pinned base with no displacement is one
+         * register-offset instruction, [JGB, base]: the prologue's guest base
+         * stays in the register the add used to form JTA from, and the add is
+         * gone.  CoreMark's hottest loop does two such accesses a turn
+         * (mov r12,[r12]; mov [r10],r11) and went from 20 words to 18. */
+        if (!hoisted && plain && m->disp == 0 && !ea_cache_has_base(b, m)) {
+            ACC_REGOFF(JGB, hb, 0);
+            ea_cache_reset();
+            return 1;
+        }
         int ra = JTA;
         if (hoisted) ra = hreg;
         else { if (!ea_cache_has_base(b, m)) a64_add_reg(b, 1, JTA, JGB, hb, 0); ea_cache_set_full(b, m->base, OCERZ_REG_NONE, 0); }
@@ -7161,6 +7172,16 @@ static int emit_mem_load_plain(A64Buf *b, const X86Insn *insn, const X86Operand 
             a64_ldr_regoff(b, size, rd, JGB, JTA, 0);
             return 1;
         }
+    }
+    /* the same one-instruction fold as the store side: base pinned, no index,
+     * no displacement: ldr [JGB, base] instead of add JTA,JGB,base + ldr [JTA]. */
+    if (mem_fast_forms_ok() && plain && insn->seg == OCERZ_SEG_NONE && insn->addrsize == 8 && !op->riprel &&
+        op->base != OCERZ_REG_NONE && op->index == OCERZ_REG_NONE && op->disp == 0 &&
+        pin_slot(op->base) >= 0 && !(rsp_is_ptr() && op->base == OCERZ_RSP) &&
+        hoist_reg_for(op->base) < 0 && !ea_cache_has_base(b, op)) {
+        emit_gpr_ld_regoff(b, size, rd, JGB, pin_hreg(pin_slot(op->base)), 0, plain);
+        ea_cache_reset();
+        return 1;
     }
 generic:
     if (!emit_mem_ea_plain_ex(b, insn, op, size, &ra, &disp, 1)) return 0;
@@ -18293,6 +18314,17 @@ static int emit_cmp_test_jcc(A64Buf *b, const X86Insn *producer,
         } else if (s->kind == OCERZ_OPK_REG && !s->high8) {
             int ss = val_slot(s->reg);
             int rm = ss >= 0 ? pin_hreg(ss) : JT1;
+            if (producer->op == OCERZ_OP_TEST && cc_is_zero_test && d->reg == s->reg &&
+                (d->size == 4 || d->size == 8)) {
+                /* test r,r before je/jne: the whole register is tested, so a
+                 * cbz/cbnz does it in one instruction and the ands is gone.
+                 * CoreMark's hottest loop (mov r12,[r12]; ...; test r12,r12;
+                 * jne) is 6 instructions a turn with it and 5 without. */
+                cbz_rn = rn; cbz_sf = sf;
+                record_src = JT2; record_dst = JT2;
+                ccop = ocerz_cc_pack(OCERZ_CC_LOGIC, d->size, 0);
+                goto skip_and_emit;
+            }
             if (ss < 0)
                 emit_gpr_rd(b, sf, JT1, s->reg);
             a64_ands_reg(b, sf, JT2, rn, rm, 0);
@@ -18301,6 +18333,7 @@ static int emit_cmp_test_jcc(A64Buf *b, const X86Insn *producer,
         if (!emitted)
             return 0;
         ccop = ocerz_cc_pack(OCERZ_CC_LOGIC, d->size, 0);
+    skip_and_emit:;
     }
     if (pre_rec) {
         if (producer->op == OCERZ_OP_CMP) {
@@ -18310,6 +18343,8 @@ static int emit_cmp_test_jcc(A64Buf *b, const X86Insn *producer,
             if (test_bit >= 0) {
                 a64_mov_imm64(b, JT2, test_mask);
                 a64_and_reg(b, 1, JT2, test_rn, JT2, 0);
+            } else if (cbz_rn >= 0) {
+                a64_ands_reg(b, cbz_sf, JT2, cbz_rn, cbz_rn, 0);
             }
             emit_defer_flags(b, ccop, JT2, JT2);
         }
@@ -18340,6 +18375,8 @@ static int emit_cmp_test_jcc(A64Buf *b, const X86Insn *producer,
                 if (test_bit >= 0) {
                     a64_mov_imm64(b, JT2, test_mask);
                     a64_and_reg(b, 1, JT2, test_rn, JT2, 0);
+                } else if (cbz_rn >= 0) {
+                    a64_ands_reg(b, cbz_sf, JT2, cbz_rn, cbz_rn, 0);
                 }
                 emit_defer_flags(b, ccop, JT2, JT2);
             }
@@ -18385,6 +18422,8 @@ static int emit_cmp_test_jcc(A64Buf *b, const X86Insn *producer,
                 if (test_bit >= 0) {
                     a64_mov_imm64(b, JT2, test_mask);
                     a64_and_reg(b, 1, JT2, test_rn, JT2, 0);
+                } else if (cbz_rn >= 0) {
+                    a64_ands_reg(b, cbz_sf, JT2, cbz_rn, cbz_rn, 0);
                 }
                 emit_defer_flags(b, ccop, JT2, JT2);
             }
@@ -18419,6 +18458,8 @@ static int emit_cmp_test_jcc(A64Buf *b, const X86Insn *producer,
                 if (test_bit >= 0)
                     a64_mov_imm64(b, JT2,
                         jcc->cc == OCERZ_CC_E ? test_mask : 0);
+                else if (cbz_rn >= 0)
+                    a64_ands_reg(b, cbz_sf, JT2, cbz_rn, cbz_rn, 0);
                 emit_defer_flags(b, ccop, JT2, JT2);
             }
         }
@@ -18442,6 +18483,8 @@ static int emit_cmp_test_jcc(A64Buf *b, const X86Insn *producer,
                 if (test_bit >= 0)
                     a64_mov_imm64(b, JT2,
                         jcc->cc == OCERZ_CC_E ? 0 : test_mask);
+                else if (cbz_rn >= 0)
+                    a64_ands_reg(b, cbz_sf, JT2, cbz_rn, cbz_rn, 0);
                 emit_defer_flags(b, ccop, JT2, JT2);
             }
         }
@@ -18495,6 +18538,7 @@ static int emit_cmp_test_jcc(A64Buf *b, const X86Insn *producer,
         }
         else {
             if (test_bit >= 0) a64_mov_imm64(b, JT2, jcc->cc == OCERZ_CC_E ? test_mask : 0);
+            else if (cbz_rn >= 0) a64_ands_reg(b, cbz_sf, JT2, cbz_rn, cbz_rn, 0);
             emit_defer_flags(b, ccop, JT2, JT2);
         }
     }
@@ -18519,6 +18563,7 @@ static int emit_cmp_test_jcc(A64Buf *b, const X86Insn *producer,
         }
         else {
             if (test_bit >= 0) a64_mov_imm64(b, JT2, jcc->cc == OCERZ_CC_E ? 0 : test_mask);
+            else if (cbz_rn >= 0) a64_ands_reg(b, cbz_sf, JT2, cbz_rn, cbz_rn, 0);
             emit_defer_flags(b, ccop, JT2, JT2);
         }
     }
@@ -22357,7 +22402,7 @@ static void *body_entry_for(const JitBlock *t, uint64_t src_sig)
      * Measured on CoreMark (ITERATIONS=5000, 5 runs): with the handoff off it is
      * 26.2k iter/s against 24.5k with it on -- no loss, so it stays off unless
      * OCERZ_HOIST_HANDOFF=1 asks for it. */
-    static int on = -1; if (on < 0) on = getenv("OCERZ_HOIST_HANDOFF") ? 1 : 0;
+    static int on = -1; if (on < 0) on = getenv("OCERZ_NO_HOIST_HANDOFF") ? 0 : 1;
     if (on && src_sig && t->hoist_sig == src_sig && t->body_noreload && ((src_sig >> 24) & 0xff) == 0)
         return (void *)t->body_noreload;
     return (void *)t->body_code;
@@ -26751,6 +26796,7 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
     g_tc_rec = 0;
     g_tc_bad = 0;
     g_tc_learned = 0;
+    g_blk_flipped = 0;
     g_tc_nrel = 0;
     g_tc_ndlog = 0;
     g_tc_nbytes = 0;
@@ -26855,6 +26901,7 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
                         if (scratch[vn - 1].ops[0].imm > vpc + len &&
                             jcc_flip_wanted(scratch[vn - 1].rip)) {
                             g_tc_learned = 1;
+                            g_blk_flipped = 1;
                             uint64_t tgt = scratch[vn - 1].ops[0].imm;
                             scratch[vn - 1].ops[0].imm = vpc + len;
                             scratch[vn - 1].cc ^= 1;
@@ -28901,6 +28948,24 @@ promo_push_fallthrough:
     blk->body_code = g_body_entry;
     blk->body_noreload = body_noreload;
     blk->hoist_sig = hoist_signature();
+    /* A block that calls (or returns) hands its successor control through a
+     * callee whose own hoist is not ours: the memory base register (JMEMBASE)
+     * it left behind is not the one a straight-edge handoff would assume.
+     * The handoff skipped the target's reload on the strength of hoist_sig
+     * alone, and that was wrong across a call (CoreMark crcstate 0x263c
+     * against 0x8e3a).  Give such a block signature 0 so no edge out of it
+     * takes the noreload entry. */
+    if (blk->hoist_sig) {
+        for (int i = 0; i < n; i++) {
+            unsigned op = blk->insns[i].op;
+            if (op == OCERZ_OP_CALL || op == OCERZ_OP_RET || op == OCERZ_OP_CALLF || op == OCERZ_OP_RETF) {
+                blk->hoist_sig = 0;
+                break;
+            }
+        }
+    }
+    if (g_blk_flipped)
+        blk->hoist_sig = 0;
     blk->ordered_loads = (uint8_t)g_blk_ordered_loads;
     blk->code_words = (uint32_t)(b.p - entry);
     if (blk->stop_patch || blk->n_stop_extra) {
