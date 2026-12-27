@@ -318,6 +318,10 @@ jobs:
           "$OUT/test_syscalls5" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_syscalls5" | tee syscalls5.txt
           grep -q "exit 0" syscalls5.txt
           echo "SYSCALLS5 OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_mmapwr" tests/android/test_mmapwr.c -ldl
+          "$OUT/test_mmapwr" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_mmapwr" | tee mmapwr.txt
+          grep -q "want 90" mmapwr.txt
+          echo "MMAPWR OK"
           for t in sigsusp:7 sigwait:31 pthkill:9 pthkill3:9; do
             n=${t%%:*}; want=${t##*:}
             clang -target aarch64-linux-gnu -O2 -o "$OUT/test_$n" "tests/android/test_$n.c" -ldl

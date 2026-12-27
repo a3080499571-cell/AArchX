@@ -90,6 +90,64 @@ static int android_bsdthread_terminate(OcerzVM *vm, OcerzCPU *cpu, const uint64_
 #define DARWIN_MAP_ANON 0x1000
 #define DARWIN_MAP_NORESERVE 0x0040
 
+/* Writable MAP_SHARED file mappings: the guest's writes have to reach the
+ * file.  A table keeps (guest address, length, fd, file offset) for every such
+ * mapping; msync(65) and munmap(73) write the range back with pwrite before
+ * the arena is released.  A copy-then-write-back model: reads see the file's
+ * bytes at map time, and until msync/munmap the file is not touched. */
+#define ANDROID_SHARED_MAX 32
+struct android_shared_map { uint64_t g, len; int fd; uint64_t off; int used; };
+static struct android_shared_map g_shared[ANDROID_SHARED_MAX];
+
+static int shared_map_add(uint64_t g, uint64_t len, int fd, uint64_t off)
+{
+    for (int i = 0; i < ANDROID_SHARED_MAX; i++)
+        if (!g_shared[i].used) {
+            g_shared[i].g = g; g_shared[i].len = len; g_shared[i].fd = fd;
+            g_shared[i].off = off; g_shared[i].used = 1;
+            return 0;
+        }
+    return -1;
+}
+
+/* Write a mapped range back to its file (a subset of a mapping, for msync). */
+static void shared_map_flush(uint64_t g, uint64_t len)
+{
+    for (int i = 0; i < ANDROID_SHARED_MAX; i++) {
+        struct android_shared_map *m = &g_shared[i];
+        if (!m->used || g < m->g || g >= m->g + m->len)
+            continue;
+        uint64_t at = g - m->g;
+        if (len > m->len - at)
+            len = m->len - at;
+        uint64_t done = 0;
+        while (done < len) {
+            ssize_t n = pwrite(m->fd, guest_ptr(g + done), (size_t)(len - done),
+                               (off_t)(m->off + at + done));
+            if (n <= 0)
+                break;
+            done += (uint64_t)n;
+        }
+    }
+}
+
+static void shared_map_remove(uint64_t g, uint64_t len)
+{
+    for (int i = 0; i < ANDROID_SHARED_MAX; i++) {
+        struct android_shared_map *m = &g_shared[i];
+        if (!m->used)
+            continue;
+        if (g >= m->g && g < m->g + m->len) {
+            uint64_t at = g - m->g;
+            uint64_t n = len > m->len - at ? m->len - at : len;
+            shared_map_flush(g, n);
+            if (n >= m->len)
+                m->used = 0;
+            return;
+        }
+    }
+}
+
 static int guest_mmap(OcerzVM *vm, OcerzCPU *cpu, const uint64_t a[6], uint64_t *out)
 {
     uint64_t addr = a[0], len = a[1];
@@ -107,8 +165,7 @@ static int guest_mmap(OcerzVM *vm, OcerzCPU *cpu, const uint64_t a[6], uint64_t 
            done here: such a call fails with EINVAL rather than pretending.  Everything
            else (MAP_PRIVATE, or a read-only MAP_SHARED) is a copy of the file, which is
            what a game's data files need.  Bytes past the end of the file stay zero. */
-        if ((flags & DARWIN_MAP_SHARED) && (prot & PROT_WRITE))
-            return EINVAL;
+        int shared_wr = (flags & DARWIN_MAP_SHARED) && (prot & PROT_WRITE);
         if ((off & 0xfffu) != 0)
             return EINVAL;
         uint64_t g = 0;
@@ -140,6 +197,13 @@ static int guest_mmap(OcerzVM *vm, OcerzCPU *cpu, const uint64_t a[6], uint64_t 
             if (n == 0)
                 break;
             done += (uint64_t)n;
+        }
+        if (shared_wr) {
+            if (shared_map_add(g, len, fd, off) != 0) {
+                ocerz_unmap(g, len);
+                return ENOMEM;
+            }
+            ocerz_jit_require_ordered(vm);
         }
         if (ocerz_protect(g, len, prot) != OCERZ_OK) {
             ocerz_unmap(g, len);
@@ -1006,7 +1070,13 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             break;
         }
         case 73: {             /* munmap(addr, len) */
+            shared_map_remove(a[0], a[1]);
             ocerz_unmap(a[0], a[1]);
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 65: {             /* msync(addr, len, flags) */
+            shared_map_flush(a[0], a[1]);
             ret_ok(cpu, 0);
             break;
         }
