@@ -44,7 +44,7 @@ struct android_bridge_entry {
     char *name;          /* the symbol name a guest import binds to, or NULL */
     OcerzAbiSig sig;
     int have_sig;
-    int is_msgsend;      /* the Objective-C message bridge: signature comes from the method */
+    int objc_kind;       /* 0 none; 1 msgSend; 2 msgSendSuper; 3 msgSendSuper2; 4 msgSend_stret */
     int variadic;        /* 0 none, 1 one trailing int, 2 printf-style (format drives), 3 scanf-style (pointers) */
 };
 
@@ -100,7 +100,14 @@ int ocerz_android_bridge_register_named(const char *name, const void *fn, const 
 /* The Objective-C message bridge entry: the guest's objc_msgSend.  Its signature is not fixed -- it is read
    from the method the send reaches (android_objc.c) -- so the entry is flagged and ocerz_android_bridge_call
    sends it there instead of calling the ABI engine with a stored signature. */
+int ocerz_android_bridge_register_objc(const char *name, int kind);
+
 int ocerz_android_bridge_register_msgsend(const char *name)
+{
+    return ocerz_android_bridge_register_objc(name, 1);
+}
+
+int ocerz_android_bridge_register_objc(const char *name, int kind)
 {
     if (entries_reserve() != 0)
         return -1;
@@ -110,7 +117,7 @@ int ocerz_android_bridge_register_msgsend(const char *name)
     if (name) {
         for (int i = 0; i < g_entries_n; i++)
             if (g_entries[i].name && strcmp(g_entries[i].name, name) == 0) {
-                g_entries[i].is_msgsend = 1;
+                g_entries[i].objc_kind = kind;
                 g_entries[i].have_sig = 0;
                 return i;
             }
@@ -118,7 +125,7 @@ int ocerz_android_bridge_register_msgsend(const char *name)
     struct android_bridge_entry *e = &g_entries[g_entries_n];
     memset(e, 0, sizeof *e);
     e->name = name ? strdup(name) : NULL;
-    e->is_msgsend = 1;
+    e->objc_kind = kind;
     return g_entries_n++;
 }
 
@@ -211,6 +218,7 @@ const void *ocerz_android_bridge_fn(int number)
 int ocerz_abi_perform(const OcerzAbiSig *sig, const void *fn, OcerzCPU *cpu);
 
 int ocerz_android_objc_msgsend(OcerzCPU *cpu);
+int ocerz_android_objc_msgsend_kind(OcerzCPU *cpu, int kind);
 
 /* ---- variadic host functions -------------------------------------------
  * The notation has nowhere to say where a function's fixed arguments stop, so a
@@ -332,8 +340,8 @@ int ocerz_android_bridge_call(int number, OcerzCPU *cpu)
     if (number < 0 || number >= g_entries_n)
         return OCERZ_EUNSUP;
     struct android_bridge_entry *e = &g_entries[number];
-    if (e->is_msgsend)
-        return ocerz_android_objc_msgsend(cpu);
+    if (e->objc_kind)
+        return ocerz_android_objc_msgsend_kind(cpu, e->objc_kind);
     if (!e->have_sig || !e->fn)
         return OCERZ_EUNSUP;
 
