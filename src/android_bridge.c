@@ -101,6 +101,17 @@ int ocerz_android_bridge_register_msgsend(const char *name)
 {
     if (entries_reserve() != 0)
         return -1;
+    /* A generic _objc_msgSend may already be registered (the runtime registers its whole symbol
+       table before this is called): turn that entry into the dynamic one instead of adding a
+       second name, or the guest's import would keep binding to the generic signature. */
+    if (name) {
+        for (int i = 0; i < g_entries_n; i++)
+            if (g_entries[i].name && strcmp(g_entries[i].name, name) == 0) {
+                g_entries[i].is_msgsend = 1;
+                g_entries[i].have_sig = 0;
+                return i;
+            }
+    }
     struct android_bridge_entry *e = &g_entries[g_entries_n];
     memset(e, 0, sizeof *e);
     e->name = name ? strdup(name) : NULL;
