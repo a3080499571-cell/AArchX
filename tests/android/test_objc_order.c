@@ -14,10 +14,11 @@ static void *rt_cgim(void *c, void *s) { (void)c; (void)s; return (void*)0x2000;
 static const char *rt_mgte(void *m) { (void)m; return "q@:q"; }
 static void *rt_selreg(const char *n) { if (!g_selp) g_selp = strdup(n); return g_selp; }
 int main(int argc, char **argv) {
-    const char *img = argc > 1 ? argv[1] : "/tmp/x86_objc";
+    const char *so = argc > 1 ? argv[1] : "/tmp/libocerz_order.so";
+    const char *img = argc > 2 ? argv[2] : "/tmp/x86_objc";
     setenv("OCERZ_JIT_CODE_KB", "65536", 1);
     setenv("OCERZ_IDENTITY", "1", 1);
-    void *h = dlopen("/tmp/libocerz_imp3.so", RTLD_NOW | RTLD_LOCAL);
+    void *h = dlopen(so, RTLD_NOW | RTLD_LOCAL);
     if (!h) { printf("dlopen FAIL: %s\n", dlerror()); return 1; }
     int (*regn)(const char*, const void*, const char*) = dlsym(h, "ocerz_android_bridge_register_named");
     int (*run)(const char*, int, char**, char**) = dlsym(h, "ocerz_android_run");
