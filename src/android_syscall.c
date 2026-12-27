@@ -30,6 +30,7 @@
 #include <sys/time.h>
 #include <sys/select.h>
 #include <sys/resource.h>
+#include <sys/sysinfo.h>
 #include <netinet/in.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -918,6 +919,56 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             }
             if (r < 0) { ret_err(cpu, errno); break; }
             ret_ok(cpu, (uint64_t)r);
+            break;
+        }
+        case 202: {            /* sysctl(name, namelen, oldp, oldlenp, newp, newlen) */
+            /* What a program asks Darwin's kernel about the machine: the common
+             * CTL_KERN / CTL_HW MIBs, answered like the host libc bridge in
+             * Machlator (darwin_sysctl_env.cpp): strings NUL-terminated with
+             * oldlenp = strlen+1, numbers in their natural width, oldp NULL
+             * queries the needed size, a short buffer copies what fits and
+             * fails with ENOMEM (Darwin's sysctl_io_string / sysctl_io_number). */
+            if (!a[0] || a[1] < 2 || !a[3]) { ret_err(cpu, EINVAL); break; }
+            int mib[6];
+            for (unsigned i = 0; i < a[1] && i < 6; i++)
+                mib[i] = (int)ocerz_ld(a[0] + (uint64_t)i * 4, 4);
+            unsigned namelen = (unsigned)a[1];
+            uint64_t oldp = a[2];
+            size_t oldlen = (size_t)ocerz_ld(a[3], 8);
+            const char *s = NULL;
+            uint64_t num = 0;
+            int nw = 0;        /* number width in bytes: 0 means none */
+            if (mib[0] == 1 /* CTL_KERN */ && namelen == 2) {
+                if (mib[1] == 2) { s = "24.5.0"; }            /* KERN_OSRELEASE */
+                else if (mib[1] == 10) { s = "machlator"; }    /* KERN_HOSTNAME */
+                else if (mib[1] == 1) { s = "Darwin"; }        /* KERN_OSTYPE */
+            } else if (mib[0] == 6 /* CTL_HW */ && namelen == 2) {
+                if (mib[1] == 1) { s = "arm64"; }              /* HW_MACHINE */
+                else if (mib[1] == 2) { s = "Mac14,2"; }       /* HW_MODEL */
+                else if (mib[1] == 3 || mib[1] == 25) { num = (uint64_t)sysconf(_SC_NPROCESSORS_ONLN); nw = 4; }
+                else if (mib[1] == 7) { num = (uint64_t)getpagesize(); nw = 4; }   /* HW_PAGESIZE */
+                else if (mib[1] == 24) {                       /* HW_MEMSIZE */
+                    struct sysinfo si;
+                    num = sysinfo(&si) == 0 ? (uint64_t)si.totalram * si.mem_unit : 8ULL << 30;
+                    nw = 8;
+                }
+            }
+            if (!s && !nw) { ret_err(cpu, ENOENT); break; }
+            if (s) {
+                size_t need = strlen(s) + 1;
+                if (!oldp) { ocerz_st(a[3], 8, need); ret_ok(cpu, 0); break; }
+                size_t cp = oldlen < need ? oldlen : need;
+                memcpy(guest_ptr(oldp), s, cp);
+                ocerz_st(a[3], 8, need);
+                if (need > cp) { ret_err(cpu, ENOMEM); break; }
+                ret_ok(cpu, 0);
+            } else {
+                if (!oldp) { ocerz_st(a[3], 8, (uint64_t)nw); ret_ok(cpu, 0); break; }
+                if (oldlen < (size_t)nw) { ocerz_st(a[3], 8, (uint64_t)nw); ret_err(cpu, ENOMEM); break; }
+                memcpy(guest_ptr(oldp), &num, (size_t)nw);
+                ocerz_st(a[3], 8, (uint64_t)nw);
+                ret_ok(cpu, 0);
+            }
             break;
         }
         case 194: {            /* getrlimit(which, rl) -- Darwin resource numbers differ from Linux */
