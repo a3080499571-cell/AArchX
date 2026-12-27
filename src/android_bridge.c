@@ -528,6 +528,14 @@ int ocerz_android_bridge_call(int number, OcerzCPU *cpu)
 {
     if (number < 0 || number >= g_entries_n)
         return OCERZ_EUNSUP;
+    /* The x86 `syscall` instruction itself puts the return address in rcx --
+     * and rcx is the 4th integer argument register.  A call that arrives
+     * through our import stub has saved the guest's rcx in r10 before the
+     * syscall (mov r10, rcx in android_imports.c stub_for), so put it back
+     * here, before any argument is read.  A hand-written `syscall` that
+     * passes its 4th argument in rcx loses it (rcx is the return address by
+     * then); compiled code always goes through the stub. */
+    cpu->gpr[OCERZ_RCX] = cpu->gpr[OCERZ_R10];
     struct android_bridge_entry *e = &g_entries[number];
     if (e->objc_kind)
         return ocerz_android_objc_msgsend_kind(cpu, e->objc_kind);

@@ -65,6 +65,7 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_cache tests/android/test_cache.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_exc tests/android/test_exc.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_multi_run tests/android/test_multi_run.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_arg6 tests/android/test_arg6.c -ldl
 
       - name: Inspect the shared library
         run: |
@@ -119,6 +120,7 @@ jobs:
             out/test_cache
             out/test_exc
             out/test_multi_run
+            out/test_arg6
             tests/android/data/x86_add3
             tests/android/data/x86_hello
             tests/android/data/x86_thr
@@ -153,6 +155,7 @@ jobs:
             tests/android/data/x86_exc3
             tests/android/data/x86_exc_objc
             tests/android/data/x86_exc5
+            tests/android/data/x86_arg6
             tests/android/data/loopbench
             tests/android/data/manyblocks
 
@@ -164,7 +167,8 @@ jobs:
       - name: Install clang
         run: |
           sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update || true
-          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends clang || true
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends clang lld qemu-user-static || true
+          command -v ld64.lld || sudo ln -sf "$(command -v ld64.lld-18)" /usr/local/bin/ld64.lld || true
           clang --version | head -1
 
       - name: Build and run the x86_64 smoke tests on ARM64 Linux
@@ -315,6 +319,10 @@ jobs:
           "$OUT/test_multi_run" "$OUT/libocerz.so" "$PWD/tests/android/data" | tee multi_run.txt
           grep -q "MULTI OK" multi_run.txt
           echo "MULTI RUN OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_arg6" tests/android/test_arg6.c -ldl
+          "$OUT/test_arg6" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_arg6" x | tee arg6.txt
+          grep -q "arg6 exit 21" arg6.txt
+          echo "ARG6 OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_tls" tests/android/test_tls.c -ldl
           "$OUT/test_tls" "$OUT/libocerz.so" "$PWD/tests/android/data/tls/main_tls" | tee tls.txt
           grep -q "TLS OK" tls.txt
@@ -333,3 +341,34 @@ jobs:
           grep -Eq "loaded=[1-9]" "$OUT/tc-many.log"
           echo "CACHE OK"
           echo "OBJC CLASS OK"
+
+  coremark-bench:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang, lld, qemu
+        run: |
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update || true
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends clang lld qemu-user-static || true
+          command -v ld64.lld || sudo ln -sf "$(command -v ld64.lld-18)" /usr/local/bin/ld64.lld || true
+
+      - name: Build the ARM64 Linux translator and run the CoreMark comparison
+        run: |
+          set -e
+          OUT="$PWD/bench-build"
+          mkdir -p "$OUT/obj"
+          FLAGS="-target aarch64-linux-gnu -march=armv8.1-a -fPIC -O2 -Iinclude"
+          SRCS=$(sed -n 's/^SRCS="\([^"]*\)"$/\1/p' scripts/build-android.sh | head -1)
+          for f in $SRCS; do clang $FLAGS -c "src/$f.c" -o "$OUT/obj/$f.o"; done
+          python3 tools/macho2elf.py src/leaf.s "$OUT/leaf.s"
+          clang $FLAGS -c "$OUT/leaf.s" -o "$OUT/obj/leaf.o"
+          python3 tools/macho2elf.py src/abicall.s "$OUT/abicall.s"
+          clang $FLAGS -c "$OUT/abicall.s" -o "$OUT/obj/abicall.o"
+          clang -target aarch64-linux-gnu -march=armv8.1-a -shared -fPIC -o "$OUT/libocerz.so" "$OUT/obj"/*.o -lm
+          IT=${BENCH_IT:-1000}
+          sh tests/bench/coremark/bench_local.sh "$IT" "$OUT/libocerz.so" | tee bench.txt
+          grep -q "CoreMark Size    : 666" bench.txt
+          grep -q "Iterations/Sec" bench.txt
+          test -x "$OUT/libocerz.so"
+          echo "COREMARK BENCH OK"

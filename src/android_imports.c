@@ -82,12 +82,26 @@ static uint64_t stub_for(int entry_no)
     stub_page_writable(g_stub_page);
     uint8_t *p = (uint8_t *)ocerz_g2h(g_stub_page) + (size_t)slot * ANDROID_STUB_BYTES;
     memset(p, 0x90, ANDROID_STUB_BYTES);
-    p[0] = 0xb8;                                  /* mov eax, imm32 */
+    /* The stub is entered by `call` from the guest: the GCC/SysV argument
+       registers are live.  `syscall` itself clobbers rcx (it receives the
+       return address) and r11 (rflags) -- rcx is the 4th integer argument, so
+       without saving it a host function's 4th argument would arrive as a code
+       address.  Keep rcx in r10 across the syscall (r10 is the 4th argument of
+       a Linux syscall; this stub's "syscall" is our own class-3 ABI call, which
+       reads no r10), then put it back before `ret`.  Bytes:
+         49 89 ca           mov r10, rcx
+         b8 imm32           mov eax, (3<<24)|entry
+         0f 05              syscall
+         4c 89 d1           mov rcx, r10
+         c3                 ret                */
+    p[0] = 0x49; p[1] = 0x89; p[2] = 0xca;     /* mov r10, rcx */
+    p[3] = 0xb8;                                   /* mov eax, imm32 */
     uint32_t v = (uint32_t)((3u << 24) | (uint32_t)entry_no);
-    memcpy(p + 1, &v, 4);
-    p[5] = 0x0f;                                  /* syscall */
-    p[6] = 0x05;
-    p[7] = 0xc3;                                  /* ret */
+    memcpy(p + 4, &v, 4);
+    p[8] = 0x0f;                                   /* syscall */
+    p[9] = 0x05;
+    p[10] = 0x4c; p[11] = 0x89; p[12] = 0xd1;  /* mov rcx, r10 */
+    p[13] = 0xc3;                                  /* ret */
     return g_stub_page + (uint64_t)slot * ANDROID_STUB_BYTES;
 }
 
