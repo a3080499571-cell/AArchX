@@ -108,6 +108,43 @@ int ocerz_android_bridge_register_msgsend(const char *name)
     return g_entries_n++;
 }
 
+/* ---- data symbols -------------------------------------------------------
+   Not every import a guest binds is a function.  A class reference such as
+   _OBJC_CLASS_$_NSObject, a global block, a constant struct: the guest reads
+   the address out of its __got and uses it as data.  Binding those to a call
+   stub would hand it the stub's address instead of the object.  So the table
+   keeps a second list of plain addresses, written straight into the slot.
+
+   This only makes sense with identity memory (guest address == host address):
+   the address of a host object is only usable by the guest there.  */
+#define ANDROID_BRIDGE_DATA_MAX 4096
+static struct { char *name; const void *addr; } g_data[ANDROID_BRIDGE_DATA_MAX];
+static int g_data_n;
+
+int ocerz_android_bridge_register_data(const char *name, const void *addr)
+{
+    if (!name || !addr || g_data_n >= ANDROID_BRIDGE_DATA_MAX)
+        return -1;
+    for (int i = 0; i < g_data_n; i++)
+        if (strcmp(g_data[i].name, name) == 0) { g_data[i].addr = addr; return i; }
+    g_data[g_data_n].name = strdup(name);
+    g_data[g_data_n].addr = addr;
+    return g_data_n++;
+}
+
+/* The address registered under `name`, or NULL. */
+const void *ocerz_android_bridge_lookup_data(const char *name)
+{
+    if (!name)
+        return NULL;
+    for (int i = 0; i < g_data_n; i++)
+        if (strcmp(g_data[i].name, name) == 0)
+            return g_data[i].addr;
+    return NULL;
+}
+
+int ocerz_android_bridge_data_count(void) { return g_data_n; }
+
 /* The entry number registered under `name`, or -1. */
 int ocerz_android_bridge_lookup(const char *name)
 {
