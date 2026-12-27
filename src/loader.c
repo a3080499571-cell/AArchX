@@ -52,6 +52,205 @@ static int read_exact(int fd, void *buf, size_t len, off_t off)
     return OCERZ_OK;
 }
 
+static uint64_t uleb64(const uint8_t **pp, const uint8_t *end)
+{
+    uint64_t v = 0;
+    unsigned shift = 0;
+    while (*pp < end && shift < 64) {
+        uint8_t b = *(*pp)++;
+        v |= (uint64_t)(b & 0x7fu) << shift;
+        if (!(b & 0x80u))
+            break;
+        shift += 7;
+    }
+    return v;
+}
+
+static uint32_t rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+static uint16_t rd16(const uint8_t *p) { return (uint16_t)((uint32_t)p[0] | (uint32_t)p[1] << 8); }
+static uint64_t rd64(const uint8_t *p) { return (uint64_t)rd32(p) | (uint64_t)rd32(p + 4) << 32; }
+static void wr64(uint8_t *p, uint64_t v)
+{
+    for (int i = 0; i < 8; i++)
+        p[i] = (uint8_t)(v >> (8 * i));
+}
+
+/* Add `slide` to the pointer (or 32-bit pc-relative value) at `vmaddr`, the way
+   dyld's REBASE opcodes do.  type: 1 = pointer, 2 = text absolute 32,
+   3 = text pc-relative 32. */
+static void apply_rebase_at(uint64_t vmaddr, uint64_t slide, int type)
+{
+    if (!slide)
+        return;
+    uint8_t *p = (uint8_t *)ocerz_g2h(vmaddr);
+    if (!p)
+        return;
+    if (type == 1) {
+        uint64_t v;
+        memcpy(&v, p, 8);
+        v += slide;
+        memcpy(p, &v, 8);
+    } else if (type == 2) {
+        uint32_t v;
+        memcpy(&v, p, 4);
+        v += (uint32_t)slide;
+        memcpy(p, &v, 4);
+    } else if (type == 3) {
+        int32_t v;
+        memcpy(&v, p, 4);
+        v += (int32_t)slide;
+        memcpy(p, &v, 4);
+    }
+}
+
+/* The classic rebase opcode stream (LC_DYLD_INFO / LC_DYLD_INFO_ONLY). */
+static int apply_classic_rebase(int fd, off_t slice_off, uint32_t off, uint32_t size,
+                                const uint64_t *segs, int nseg, uint64_t slide)
+{
+    if (!off || !size)
+        return OCERZ_OK;
+    uint8_t *buf = (uint8_t *)malloc(size);
+    if (!buf)
+        return OCERZ_ENOMEM;
+    if (read_exact(fd, buf, size, slice_off + (off_t)off) != OCERZ_OK) {
+        free(buf);
+        return OCERZ_EFORMAT;
+    }
+    const uint8_t *p = buf, *end = buf + size;
+    int type = 1, seg = -1;
+    uint64_t addr = 0;
+    while (p < end) {
+        uint8_t b = *p++;
+        uint8_t op = b & 0xf0u, imm = b & 0x0fu;
+        if (op == 0x00u) {                       /* REBASE_OPCODE_DONE */
+            break;
+        } else if (op == 0x10u) {                /* SET_TYPE_IMM */
+            type = imm;
+        } else if (op == 0x20u) {                /* SET_SEGMENT_AND_OFFSET_ULEB */
+            seg = imm;
+            addr = uleb64(&p, end);
+        } else if (op == 0x30u) {                /* ADD_ADDR_ULEB */
+            addr += uleb64(&p, end);
+        } else if (op == 0x40u) {                /* ADD_ADDR_IMM_SCALED */
+            addr += (uint64_t)imm * 8;
+        } else if (op == 0x50u) {                /* DO_REBASE_IMM_TIMES */
+            for (unsigned i = 0; i < imm; i++) {
+                if (seg >= 0 && seg < nseg)
+                    apply_rebase_at(segs[seg] + slide + addr, slide, type);
+                addr += 8;
+            }
+        } else if (op == 0x60u) {                /* DO_REBASE_ULEB_TIMES */
+            uint64_t count = uleb64(&p, end);
+            for (uint64_t i = 0; i < count; i++) {
+                if (seg >= 0 && seg < nseg)
+                    apply_rebase_at(segs[seg] + slide + addr, slide, type);
+                addr += 8;
+            }
+        } else if (op == 0x70u) {                /* DO_REBASE_ADD_ADDR_ULEB */
+            if (seg >= 0 && seg < nseg)
+                apply_rebase_at(segs[seg] + slide + addr, slide, type);
+            addr += uleb64(&p, end) + 8;
+        } else if (op == 0x80u) {                /* DO_REBASE_ULEB_TIMES_SKIPPING_ULEB */
+            uint64_t count = uleb64(&p, end);
+            uint64_t skip = uleb64(&p, end);
+            for (uint64_t i = 0; i < count; i++) {
+                if (seg >= 0 && seg < nseg)
+                    apply_rebase_at(segs[seg] + slide + addr, slide, type);
+                addr += 8 + skip;
+            }
+        } else {
+            free(buf);
+            return OCERZ_EFORMAT;
+        }
+    }
+    free(buf);
+    return OCERZ_OK;
+}
+
+/* Chained fixups: the starts table of one image.  Only the rebase entries are
+   applied here (a dylib's own pointers); the main executable's rebase and bind
+   entries are applied by android_imports.c, which can resolve the binds. */
+static int apply_chained_rebase(int fd, off_t slice_off, uint32_t off, uint32_t size,
+                                uint64_t image_base, uint64_t slide)
+{
+    if (!off || !size)
+        return OCERZ_OK;
+    uint8_t *buf = (uint8_t *)malloc(size);
+    if (!buf)
+        return OCERZ_ENOMEM;
+    if (read_exact(fd, buf, size, slice_off + (off_t)off) != OCERZ_OK) {
+        free(buf);
+        return OCERZ_EFORMAT;
+    }
+    int rc = OCERZ_OK;
+    if (size < 28 || rd32(buf) != 0) {          /* fixups_version must be 0 */
+        rc = OCERZ_EFORMAT;
+        goto out;
+    }
+    uint32_t starts_off = rd32(buf + 4);
+    if (starts_off + 4 > size) { rc = OCERZ_EFORMAT; goto out; }
+    const uint8_t *starts = buf + starts_off;
+    const uint8_t *end = buf + size;
+    uint32_t seg_count = rd32(starts);
+    if (starts_off + 4 + (uint64_t)seg_count * 4 > size) { rc = OCERZ_EFORMAT; goto out; }
+    for (uint32_t si = 0; si < seg_count; si++) {
+        uint32_t seg_off = rd32(starts + 4 + si * 4);
+        if (!seg_off)
+            continue;
+        if (starts_off + seg_off + 22 > size)
+            continue;
+        const uint8_t *s = starts + seg_off;
+        uint16_t page_size = rd16(s + 4);
+        uint16_t pointer_format = rd16(s + 6);
+        uint64_t segment_offset = rd64(s + 8);
+        uint16_t page_count = rd16(s + 20);
+        if (page_size == 0 || s + 22 + (uint64_t)page_count * 2 > end)
+            continue;
+        const uint8_t *page_start = s + 22;
+        for (uint16_t pi = 0; pi < page_count; pi++) {
+            uint16_t ps = rd16(page_start + pi * 2);
+            if (ps == 0xffffu)                  /* DYLD_CHAINED_PTR_START_NONE */
+                continue;
+            if (ps & 0x8000u) {
+                /* DYLD_CHAINED_PTR_START_MULTI: overflow list follows page_start[].
+                   (No compiler here emits it; the main image's walker handles it.) */
+                continue;
+            }
+            uint64_t chain_off = segment_offset + (uint64_t)pi * page_size + ps;
+            for (;;) {
+                if (chain_off + 8 > image_base + size)
+                    break;
+                uint8_t *slot = (uint8_t *)ocerz_g2h(image_base + chain_off);
+                if (!slot)
+                    break;
+                uint64_t raw = rd64(slot);
+                uint64_t next = 0;
+                if (pointer_format == 2 || pointer_format == 6) {   /* PTR_64 / PTR_64_OFFSET */
+                    next = (raw >> 51) & 0xfffu;
+                    if (!(raw >> 63)) {                              /* rebase, not bind */
+                        uint64_t target = raw & 0xfffffffffull;
+                        uint64_t high8 = (raw >> 36) & 0xffu;
+                        uint64_t value = (pointer_format == 6 ? image_base + target : target + slide)
+                                         | (high8 << 56);
+                        wr64(slot, value);
+                    }
+                } else {
+                    break;                                           /* other pointer formats: not x86_64 */
+                }
+                if (!next)
+                    break;
+                chain_off += next * 4;
+            }
+        }
+    }
+out:
+    free(buf);
+    return rc;
+}
+
 static int select_fat_slice(int fd, uint32_t magic, uint64_t *slice_off)
 {
     int is_64 = (magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64);
@@ -189,6 +388,10 @@ static int load_image_common(const char *path, OcerzImage *img, int dylib)
     int entry_is_unixthread = 0;
     uint64_t main_entryoff = 0;
     int have_main = 0;
+    uint64_t seg_addrs[64];
+    int nseg = 0;
+    uint32_t rebase_off = 0, rebase_size = 0;
+    uint32_t chained_off = 0, chained_size = 0;
 
     uint32_t off = 0;
     for (uint32_t i = 0; i < mh.ncmds; i++) {
@@ -217,6 +420,8 @@ static int load_image_common(const char *path, OcerzImage *img, int dylib)
             }
             struct segment_command_64 sc;
             memcpy(&sc, cmds + off, sizeof sc);
+            if (nseg < (int)(sizeof seg_addrs / sizeof seg_addrs[0]))
+                seg_addrs[nseg++] = sc.vmaddr;   /* index = LC_SEGMENT_64 order (dyld's rebase seg index) */
             if (sc.vmaddr == 0 && sc.initprot == 0) {
                 off += lc.cmdsize;
                 continue;
@@ -258,6 +463,18 @@ static int load_image_common(const char *path, OcerzImage *img, int dylib)
                     entry_is_unixthread = 1;
                 }
                 p = (uint32_t)(body + regbytes);
+            }
+        } else if (lc.cmd == 0x22u /* LC_DYLD_INFO */ || lc.cmd == 0x80000022u /* LC_DYLD_INFO_ONLY */) {
+            if (lc.cmdsize >= sizeof(struct dyld_info_command)) {
+                struct dyld_info_command di;
+                memcpy(&di, cmds + off, sizeof di);
+                rebase_off = di.rebase_off;
+                rebase_size = di.rebase_size;
+            }
+        } else if (lc.cmd == 0x80000034u /* LC_DYLD_CHAINED_FIXUPS */) {
+            if (lc.cmdsize >= 16) {   /* struct linkedit_data_command: cmd, cmdsize, dataoff, datasize */
+                chained_off = rd32(cmds + off + 8);
+                chained_size = rd32(cmds + off + 12);
             }
         } else if (lc.cmd == LC_MAIN) {
             if (lc.cmdsize < sizeof(struct entry_point_command)) {
@@ -366,6 +583,28 @@ static int load_image_common(const char *path, OcerzImage *img, int dylib)
         off += lc.cmdsize;
     }
 
+    /* Rebase: classic opcode stream for every image; chained fixups' rebase
+       entries here for a dylib (its own pointers).  The main executable's chained
+       rebase+bind entries are applied by android_imports.c, which resolves binds. */
+    if (rebase_off && rebase_size) {
+        int rrc = apply_classic_rebase(fd, (off_t)slice_off, rebase_off, rebase_size, seg_addrs, nseg,
+                                       img->slide);
+        if (rrc != OCERZ_OK) {
+            free(cmds2);
+            close(fd);
+            return rrc;
+        }
+    }
+    if (dylib && chained_off && chained_size) {
+        int rrc = apply_chained_rebase(fd, (off_t)slice_off, chained_off, chained_size, img->mh_gaddr,
+                                       img->slide);
+        if (rrc != OCERZ_OK) {
+            free(cmds2);
+            close(fd);
+            return rrc;
+        }
+    }
+
     for (int writable = 0; writable <= 1; writable++) {
         off = 0;
         for (uint32_t i = 0; i < mh.ncmds; i++) {
@@ -386,6 +625,14 @@ static int load_image_common(const char *path, OcerzImage *img, int dylib)
 
     free(cmds2);
     close(fd);
+
+#if !defined(__APPLE__)
+    /* Thread-local variables: descriptors in __thread_vars get the per-thread
+       accessor; the template is copied lazily on each thread's first access
+       (android_imports.c).  Called after rebase so a pointer in __thread_data
+       is already fixed when the template is copied. */
+    ocerz_android_tlv_register(img);
+#endif
 
     OCERZ_LOG("loaded %s entry=%#llx mh=%#llx range=[%#llx,%#llx) %s pie=%d\n",
               img->path,

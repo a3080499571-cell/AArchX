@@ -30,4 +30,12 @@ int ocerz_load_image(const char *path, OcerzImage *img);
 int ocerz_load_dylib(const char *path, OcerzImage *img);
 int ocerz_setup_stack(struct OcerzVM *vm, const OcerzImage *img, int argc, char **argv, char **envp);
 
+#if !defined(__APPLE__)
+/* Android: register an image's thread-local variables (the __thread_vars TLV
+   descriptors) and give each descriptor the per-thread accessor.  Called by the
+   loader after the image is mapped and rebased; returns the number of
+   descriptors (0 when the image has none). */
+int ocerz_android_tlv_register(const OcerzImage *img);
+#endif
+
 #endif

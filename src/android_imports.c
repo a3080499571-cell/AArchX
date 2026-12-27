@@ -31,8 +31,10 @@
 #include "ocerz/types.h"
 #include "ocerz/mem.h"
 #include "ocerz/android_compat.h"
+#include "ocerz/loader.h"
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +44,7 @@
 
 const void *ocerz_android_bridge_lookup_data(const char *name);
 int ocerz_android_bridge_lookup(const char *name);
+int ocerz_android_bridge_register_named(const char *name, const void *fn, const char *notation);
 uint64_t ocerz_android_dylib_lookup(const char *name);
 
 /* One page of stubs: 16 bytes each, up to 256 of them. */
@@ -117,6 +120,367 @@ static int64_t bind_sleb(const uint8_t **pp, const uint8_t *end)
     return v;
 }
 
+static uint32_t ld32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+static uint16_t ld16le(const uint8_t *p) { return (uint16_t)((uint32_t)p[0] | (uint32_t)p[1] << 8); }
+static uint64_t ld64le(const uint8_t *p) { return (uint64_t)ld32le(p) | (uint64_t)ld32le(p + 4) << 32; }
+
+/* ---- chained fixups (LC_DYLD_CHAINED_FIXUPS) -----------------------------
+   dyld's modern fixup table: each pointer slot holds a chained word whose
+   `next` field (bits 51..62, 4-byte units) reaches the next slot on the page.
+   A bind entry names an import record (ordinal in bits 0..23, an 8-bit signed
+   addend in bits 24..31); a rebase entry holds the target's vmaddr (PTR_64) or
+   its offset from the image base (PTR_64_OFFSET) plus a high8 byte.  The main
+   executable's table is applied here because binds need the bridge's symbol
+   table; a dylib's rebase entries are applied by loader.c. */
+struct chained_import {
+    const char *name;
+    int64_t addend;
+};
+
+static int chained_import_at(const uint8_t *data, size_t size, uint32_t imports_off, uint32_t symbols_off,
+                             uint32_t count, uint32_t format, uint32_t ordinal, struct chained_import *out)
+{
+    out->name = NULL;
+    out->addend = 0;
+    if (ordinal >= count || symbols_off >= size)
+        return 0;
+    const uint8_t *sym = data + symbols_off;
+    size_t symcap = size - symbols_off;
+    uint64_t name_off = 0;
+    if (format == 1) {                       /* DYLD_CHAINED_IMPORT */
+        if ((uint64_t)imports_off + (uint64_t)(ordinal + 1) * 4 > size)
+            return 0;
+        uint32_t v = ld32le(data + imports_off + ordinal * 4);
+        name_off = (v >> 9) & 0x7fffffu;   /* lib_ordinal:8, weak:1, name_offset:23 */
+    } else if (format == 2) {                /* DYLD_CHAINED_IMPORT_ADDEND */
+        if ((uint64_t)imports_off + (uint64_t)(ordinal + 1) * 8 > size)
+            return 0;
+        const uint8_t *r = data + imports_off + ordinal * 8;
+        uint32_t v = ld32le(r);
+        int32_t add = (int32_t)ld32le(r + 4);
+        name_off = (v >> 9) & 0x7fffffu;
+        out->addend = add;
+    } else if (format == 3) {                /* DYLD_CHAINED_IMPORT_ADDEND64 */
+        if ((uint64_t)imports_off + (uint64_t)(ordinal + 1) * 16 > size)
+            return 0;
+        const uint8_t *r = data + imports_off + ordinal * 16;
+        uint64_t v = (uint64_t)ld32le(r) | (uint64_t)ld32le(r + 4) << 32;
+        int64_t add;
+        memcpy(&add, r + 8, 8);
+        name_off = v >> 32;
+        out->addend = add;
+    } else {
+        return 0;
+    }
+    if (name_off >= symcap)
+        return 0;
+    out->name = (const char *)(sym + name_off);
+    return out->name[0] != 0;
+}
+
+static void chained_walk_chain(const uint8_t *data, size_t size, uint32_t imports_off, uint32_t symbols_off,
+                               uint32_t imports_count, uint32_t imports_format, uint64_t image_base,
+                               uint16_t pointer_format, uint64_t segment_offset, uint16_t page_size,
+                               uint16_t page, uint16_t start, int *bound, int *unknown)
+{
+    if (pointer_format != 2 && pointer_format != 6)   /* DYLD_CHAINED_PTR_64 / _64_OFFSET */
+        return;
+    uint64_t off = segment_offset + (uint64_t)page * page_size + start;
+    for (;;) {
+        uint8_t *slot = (uint8_t *)ocerz_g2h(image_base + off);
+        if (!slot)
+            break;
+        uint64_t raw;
+        memcpy(&raw, slot, 8);
+        uint64_t next = (raw >> 51) & 0xfffu;
+        if (raw >> 63) {                              /* bind */
+            uint32_t ordinal = (uint32_t)(raw & 0xffffffu);
+            int64_t addend = (int8_t)((raw >> 24) & 0xffu);
+            struct chained_import imp;
+            if (!chained_import_at(data, size, imports_off, symbols_off, imports_count, imports_format,
+                                   ordinal, &imp)) {
+                (*unknown)++;
+            } else {
+                uint64_t val = 0;
+                uint64_t dylib = ocerz_android_dylib_lookup(imp.name);
+                if (dylib) {
+                    val = dylib;
+                } else {
+                    const void *ds = ocerz_android_bridge_lookup_data(imp.name);
+                    if (ds) {
+                        val = (uint64_t)(uintptr_t)ds;
+                    } else {
+                        int entry_no = ocerz_android_bridge_lookup(imp.name);
+                        if (entry_no >= 0)
+                            val = stub_for(entry_no);
+                    }
+                }
+                if (val) {
+                    val = (uint64_t)((int64_t)val + addend + imp.addend);
+                    memcpy(slot, &val, 8);
+                    (*bound)++;
+                } else {
+                    (*unknown)++;
+                }
+            }
+        } else {                                      /* rebase */
+            uint64_t target = raw & 0xfffffffffull;
+            uint64_t high8 = (raw >> 36) & 0xffu;
+            uint64_t val = (pointer_format == 6 ? image_base + target : target) | (high8 << 56);
+            memcpy(slot, &val, 8);
+        }
+        if (!next)
+            break;
+        off += (uint64_t)next * 4;
+    }
+}
+
+static int apply_chained_fixups(const char *path, uint64_t image_base, uint32_t coff, uint32_t csize,
+                                int *bound, int *unknown)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    uint8_t *data = (uint8_t *)malloc(csize);
+    if (!data) { close(fd); return -1; }
+    if (pread(fd, data, csize, (off_t)coff) != (ssize_t)csize) {
+        free(data); close(fd); return -1;
+    }
+    close(fd);
+    if (csize < 28 || ld32le(data) != 0) {           /* fixups_version */
+        free(data);
+        return 0;
+    }
+    uint32_t starts_off = ld32le(data + 4), imports_off = ld32le(data + 8), symbols_off = ld32le(data + 12);
+    uint32_t imports_count = ld32le(data + 16), imports_format = ld32le(data + 20);
+    uint32_t symbols_format = ld32le(data + 24);
+    if (symbols_format != 0 || (uint64_t)starts_off + 4 > csize) {
+        free(data);
+        return 0;
+    }
+    const uint8_t *starts = data + starts_off;
+    uint32_t seg_count = ld32le(starts);
+    if ((uint64_t)starts_off + 4 + (uint64_t)seg_count * 4 > csize) {
+        free(data);
+        return 0;
+    }
+    for (uint32_t si = 0; si < seg_count; si++) {
+        uint32_t seg_off = ld32le(starts + 4 + si * 4);
+        if (!seg_off)
+            continue;
+        if ((uint64_t)starts_off + seg_off + 22 > csize)
+            continue;
+        const uint8_t *s = starts + seg_off;
+        uint16_t page_size = ld16le(s + 4);
+        uint16_t pointer_format = ld16le(s + 6);
+        uint64_t segment_offset = ld64le(s + 8);
+        uint16_t page_count = ld16le(s + 20);
+        if (!page_size || (uint64_t)starts_off + seg_off + 22 + (uint64_t)page_count * 2 > csize)
+            continue;
+        const uint8_t *page_start = s + 22;
+        for (uint16_t pi = 0; pi < page_count; pi++) {
+            uint16_t ps = ld16le(page_start + pi * 2);
+            if (ps == 0xffffu)                       /* DYLD_CHAINED_PTR_START_NONE */
+                continue;
+            if (ps & 0x8000u) {
+                /* DYLD_CHAINED_PTR_START_MULTI: the overflow list follows
+                   page_start[page_count]; the last entry has bit 15 set. */
+                const uint8_t *ov = page_start + (size_t)page_count * 2;
+                size_t ov_left = (csize - ((size_t)starts_off + seg_off + 22 + (size_t)page_count * 2)) / 2;
+                for (size_t k = 0; k < ov_left; k++) {
+                    uint16_t e = ld16le(ov + k * 2);
+                    chained_walk_chain(data, csize, imports_off, symbols_off, imports_count, imports_format,
+                                       image_base, pointer_format, segment_offset, page_size, pi,
+                                       (uint16_t)(e & 0x7fffu), bound, unknown);
+                    if (e & 0x8000u)
+                        break;
+                }
+                continue;
+            }
+            chained_walk_chain(data, csize, imports_off, symbols_off, imports_count, imports_format,
+                               image_base, pointer_format, segment_offset, page_size, pi, ps, bound, unknown);
+        }
+    }
+    free(data);
+    return 0;
+}
+
+/* ---- thread-local variables (__thread_vars TLV descriptors) --------------
+   clang's x86_64 Darwin code reads a __thread variable through its 24-byte
+   descriptor: lea desc, %rdi; call *(%rdi) — the descriptor's thunk returns
+   this thread's address of the variable, which lives at `offset` in the
+   image's per-thread TLS block.  The static linker fills the block template
+   from __thread_data and puts zero-filled variables in __thread_bss.
+   ocerz_android_tlv_register gives every descriptor a guest stub that calls
+   tlv_get(); tlv_get() allocates the block lazily for the calling host thread
+   (guest threads are host pthreads), copies the template, and returns
+   block + offset as a guest address. */
+#define TLV_MAX_IMAGES 32
+#define TLV_MAX_THREADS 64
+struct tlv_image {
+    int used;
+    uint64_t data;       /* guest address of the __thread_data template */
+    uint32_t data_size;
+    uint32_t block_size;
+};
+struct tlv_thread {
+    int used;
+    pthread_t tid;
+    uint8_t *blocks[TLV_MAX_IMAGES];   /* host pointers, allocated in guest memory */
+};
+static struct tlv_image g_tlv_images[TLV_MAX_IMAGES];
+static struct tlv_thread g_tlv_threads[TLV_MAX_THREADS];
+static pthread_mutex_t g_tlv_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_tlv_stub;
+
+/* Bridge entry called by the descriptor's thunk stub with rdi = descriptor
+   (the 'p' argument class hands us its host address). */
+static uint64_t tlv_get(void *desc_host)
+{
+    const uint8_t *d = (const uint8_t *)desc_host;
+    uint32_t img = 0;
+    uint64_t off = 0;
+    memcpy(&img, d + 8, 4);
+    memcpy(&off, d + 16, 8);
+    if (img >= TLV_MAX_IMAGES || !g_tlv_images[img].used)
+        return 0;
+    pthread_t self = pthread_self();
+    pthread_mutex_lock(&g_tlv_lock);
+    struct tlv_thread *t = NULL, *free_slot = NULL;
+    for (int i = 0; i < TLV_MAX_THREADS; i++) {
+        if (g_tlv_threads[i].used && pthread_equal(g_tlv_threads[i].tid, self)) {
+            t = &g_tlv_threads[i];
+            break;
+        }
+        if (!g_tlv_threads[i].used && !free_slot)
+            free_slot = &g_tlv_threads[i];
+    }
+    if (!t) {
+        if (!free_slot) {
+            pthread_mutex_unlock(&g_tlv_lock);
+            return 0;
+        }
+        t = free_slot;
+        memset(t, 0, sizeof *t);
+        t->tid = self;
+        t->used = 1;
+    }
+    uint8_t *blk = t->blocks[img];
+    if (!blk) {
+        struct tlv_image *im = &g_tlv_images[img];
+        uint64_t gaddr = ocerz_map_anywhere(im->block_size, PROT_READ | PROT_WRITE);
+        if (gaddr) {
+            blk = (uint8_t *)ocerz_g2h(gaddr);
+            memset(blk, 0, im->block_size);
+            if (im->data && im->data_size)
+                memcpy(blk, ocerz_g2h(im->data), im->data_size);
+            t->blocks[img] = blk;
+        }
+    }
+    pthread_mutex_unlock(&g_tlv_lock);
+    if (!blk)
+        return 0;
+    return ocerz_h2g(blk) + off;
+}
+
+int ocerz_android_tlv_register(const OcerzImage *img)
+{
+    if (!img || !img->path[0])
+        return 0;
+    int fd = open(img->path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    struct mach_header_64 mh;
+    if (read(fd, &mh, sizeof mh) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu) {
+        close(fd);
+        return 0;
+    }
+    uint8_t *cmds = (uint8_t *)malloc(mh.sizeofcmds);
+    if (!cmds) { close(fd); return -1; }
+    if (pread(fd, cmds, mh.sizeofcmds, (off_t)sizeof mh) != (ssize_t)mh.sizeofcmds) {
+        free(cmds); close(fd); return -1;
+    }
+    close(fd);
+    uint64_t vars = 0, vars_size = 0;
+    uint64_t data = 0, data_size = 0;
+    uint64_t bss_lo = ~(uint64_t)0;
+    uint64_t end = 0;
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < mh.ncmds; i++) {
+        if (at + 8 > mh.sizeofcmds)
+            break;
+        uint32_t cmd = ld32le(cmds + at), cs = ld32le(cmds + at + 4);
+        if (cs < 8 || at + cs > mh.sizeofcmds)
+            break;
+        if (cmd == 0x19u && cs >= sizeof(struct segment_command_64)) {
+            struct segment_command_64 sc;
+            memcpy(&sc, cmds + at, sizeof sc);
+            uint32_t so = at + (uint32_t)sizeof(struct segment_command_64);
+            for (uint32_t k = 0; k < sc.nsects && so + sizeof(struct section_64) <= at + cs;
+                 k++, so += sizeof(struct section_64)) {
+                struct section_64 s;
+                memcpy(&s, cmds + so, sizeof s);
+                uint32_t type = s.flags & 0xffu;
+                if (type == 0x13u) {                 /* S_THREAD_LOCAL_VARIABLES */
+                    vars = s.addr;
+                    vars_size = s.size;
+                } else if (type == 0x11u) {          /* S_THREAD_LOCAL_REGULAR (template) */
+                    data = s.addr;
+                    data_size = s.size;
+                    if (s.addr + s.size > end)
+                        end = s.addr + s.size;
+                } else if (type == 0x12u || type == 0x15u) {  /* bss / common: zero-filled */
+                    if (s.addr < bss_lo)
+                        bss_lo = s.addr;
+                    if (s.addr + s.size > end)
+                        end = s.addr + s.size;
+                }
+            }
+        }
+        at += cs;
+    }
+    free(cmds);
+    if (!vars || vars_size < 24)
+        return 0;
+    if (!g_tlv_stub) {
+        int e = ocerz_android_bridge_register_named("__tlv_bootstrap", (const void *)tlv_get, "p(p)");
+        if (e < 0)
+            return -1;
+        g_tlv_stub = stub_for(e);
+        if (!g_tlv_stub)
+            return -1;
+    }
+    /* The TLS block starts at the image's lowest thread-local section (the
+       __thread_data template when there is one). */
+    uint64_t base = data ? data : (bss_lo != ~(uint64_t)0 ? bss_lo : end);
+    uint64_t block = end > base ? end - base : 0;
+    uint32_t block_size = (uint32_t)block + 64;   /* slack for alignment */
+    pthread_mutex_lock(&g_tlv_lock);
+    int slot = -1;
+    for (int i = 0; i < TLV_MAX_IMAGES; i++)
+        if (!g_tlv_images[i].used) { slot = i; break; }
+    if (slot < 0) {
+        pthread_mutex_unlock(&g_tlv_lock);
+        return -1;
+    }
+    g_tlv_images[slot].used = 1;
+    g_tlv_images[slot].data = data ? data + img->slide : 0;
+    g_tlv_images[slot].data_size = (uint32_t)data_size;
+    g_tlv_images[slot].block_size = block_size;
+    pthread_mutex_unlock(&g_tlv_lock);
+    int n = 0;
+    for (uint64_t o = 0; o + 24 <= vars_size; o += 24) {
+        uint64_t desc = vars + img->slide + o;
+        ocerz_st(desc, 8, g_tlv_stub);            /* thunk */
+        ocerz_st(desc + 8, 8, (uint64_t)slot);    /* key: our image slot; offset at +16 stays */
+        n++;
+    }
+    return n;
+}
+
 int ocerz_android_bind_imports(const char *path, int *unknown_out)
 {
     int fd = open(path, O_RDONLY);
@@ -144,6 +508,7 @@ int ocerz_android_bind_imports(const char *path, int *unknown_out)
     uint64_t seg_vmaddr[64];
     int nseg = 0;
     uint32_t bind_off = 0, bind_size = 0;
+    uint32_t chained_off = 0, chained_size = 0;
     uint64_t slide = 0;
     int have_slide = 0;
 
@@ -202,13 +567,24 @@ int ocerz_android_bind_imports(const char *path, int *unknown_out)
                 bind_off = di.bind_off;
                 bind_size = di.bind_size;
             }
+        } else if (cmd == 0x80000034u /* LC_DYLD_CHAINED_FIXUPS */ && cmdsize >= 16) {
+            chained_off = (uint32_t)ld32le(cmds + at + 8);
+            chained_size = (uint32_t)ld32le(cmds + at + 12);
         }
         at += cmdsize;
     }
     free(cmds);
+    int bound = 0, unknown = 0;
+    /* Chained fixups first: their slots still hold the chained words; the
+       indirect-symbol binding below would overwrite a __got slot before the
+       chain walk could read its `next` field. */
+    if (chained_off && chained_size)
+        apply_chained_fixups(path, slide, chained_off, chained_size, &bound, &unknown);
     if (!have_sym || !have_dsym || symt.nsyms == 0 || dsymt.nindirectsyms == 0 || nsecs == 0) {
+        if (unknown_out)
+            *unknown_out = unknown;
         close(fd);
-        return 0;
+        return bound;
     }
 
     struct nlist_64 *syms = (struct nlist_64 *)malloc((size_t)symt.nsyms * sizeof *syms);
@@ -227,7 +603,6 @@ int ocerz_android_bind_imports(const char *path, int *unknown_out)
     close(fd);
     (void)slide;
 
-    int bound = 0, unknown = 0;
     for (int si = 0; si < nsecs; si++) {
         struct bind_section *s = &secs[si];
         if (!s->addr || !s->size)
