@@ -58,7 +58,8 @@ static uint64_t stub_for(int entry_no)
     }
     if (g_stub_next >= 256)
         return 0;
-    uint8_t *p = (uint8_t *)ocerz_g2h(g_stub_page) + (size_t)g_stub_next * ANDROID_STUB_BYTES;
+    int slot = g_stub_next++;
+    uint8_t *p = (uint8_t *)ocerz_g2h(g_stub_page) + (size_t)slot * ANDROID_STUB_BYTES;
     memset(p, 0x90, ANDROID_STUB_BYTES);
     p[0] = 0xb8;                                  /* mov eax, imm32 */
     uint32_t v = (uint32_t)((3u << 24) | (uint32_t)entry_no);
@@ -66,7 +67,7 @@ static uint64_t stub_for(int entry_no)
     p[5] = 0x0f;                                  /* syscall */
     p[6] = 0x05;
     p[7] = 0xc3;                                  /* ret */
-    return g_stub_page + (uint64_t)g_stub_next * ANDROID_STUB_BYTES;
+    return g_stub_page + (uint64_t)slot * ANDROID_STUB_BYTES;
 }
 
 /* One section that holds pointers to imported symbols: __stubs (entries are
