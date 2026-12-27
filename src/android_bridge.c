@@ -32,6 +32,7 @@
 #include "ocerz/abi.h"
 #include "ocerz/mem.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -44,6 +45,7 @@ struct android_bridge_entry {
     OcerzAbiSig sig;
     int have_sig;
     int is_msgsend;      /* the Objective-C message bridge: signature comes from the method */
+    int variadic;        /* 0 none, 1 one trailing int, 2 printf-style (format drives), 3 scanf-style (pointers) */
 };
 
 static struct android_bridge_entry *g_entries;
@@ -157,6 +159,28 @@ const void *ocerz_android_bridge_lookup_data(const char *name)
 
 int ocerz_android_bridge_data_count(void) { return g_data_n; }
 
+/* A variadic function: the named part has a notation, the rest is read out of the
+   guest's registers/stack the way the format string (or the one fixed argument the
+   ellipsis stands for) says, and put on the arm64 stack in the order Apple's variadic
+   convention wants (every variadic argument in its own eight-byte slot, a double
+   included, where the x86_64 guest put it in registers). */
+int ocerz_android_bridge_register_variadic(const char *name, const void *fn, const char *named_notation,
+                                           int mode)
+{
+    if (!fn || !named_notation || entries_reserve() != 0)
+        return -1;
+    struct android_bridge_entry *e = &g_entries[g_entries_n];
+    memset(e, 0, sizeof *e);
+    if (ocerz_abi_parse(named_notation, &e->sig) != 0)
+        return -1;
+    e->fn = fn;
+    e->notation = strdup(named_notation);
+    e->name = name ? strdup(name) : NULL;
+    e->have_sig = 1;
+    e->variadic = mode;
+    return g_entries_n++;
+}
+
 /* The entry number registered under `name`, or -1. */
 int ocerz_android_bridge_lookup(const char *name)
 {
@@ -188,6 +212,107 @@ int ocerz_abi_perform(const OcerzAbiSig *sig, const void *fn, OcerzCPU *cpu);
 
 int ocerz_android_objc_msgsend(OcerzCPU *cpu);
 
+/* ---- variadic host functions -------------------------------------------
+ * The notation has nowhere to say where a function's fixed arguments stop, so a
+ * variadic shim is registered with the notation of its NAMED part plus a mode:
+ *
+ *   1  one trailing int    open(path, flags, mode), fcntl(fd, cmd, arg)
+ *   2  printf-style        the last named pointer is a format string
+ *   3  scanf-style         same, every variadic argument is a pointer
+ *
+ * x86_64 passes variadic arguments like fixed ones (next integer/xmm register, then
+ * the stack); Apple arm64 puts every variadic argument on the stack in its own
+ * eight-byte slot, a double included, no floating-point register used.  The named
+ * part is read with ocerz_abi_read_guest (x86 side), the variadic part with
+ * ocerz_abi_va_start/va_arg (also x86 side), and the two go to the host the arm64
+ * way: named in registers, variadic appended to the stack block. */
+
+#define ANDROID_VA_ONE_INT 1
+#define ANDROID_VA_PRINTF 2
+#define ANDROID_VA_SCANF 3
+
+int ocerz_objc_format_classes(const char *fmt, int dialect, char *out, size_t outlen,
+                              const char **why);
+#define ANDROID_FMT_C 1
+
+static int va_int_arg_count(const OcerzAbiSig *sig, int upto)
+{
+    int n = 0;
+    for (int i = 0; i < upto; i++)
+        if (sig->arg[i] != 'f' && sig->arg[i] != 'd' && sig->arg[i] != 'D')
+            n++;
+    return n;
+}
+
+static int android_variadic_call(struct android_bridge_entry *e, OcerzCPU *cpu)
+{
+    OcerzAbiCall call;
+    if (ocerz_abi_read_guest(&e->sig, cpu, &call) != OCERZ_OK)
+        return OCERZ_EUNSUP;
+
+    uint64_t stack[OCERZ_ABI_MAX_STACK + 256];
+    size_t words = (size_t)call.nstack;
+    if (words > OCERZ_ABI_MAX_STACK)
+        return OCERZ_EUNSUP;
+    memcpy(stack, call.stack, words * 8);
+
+    uint64_t slots[256];
+    int nslots = 0;
+
+    if (e->variadic == ANDROID_VA_ONE_INT) {
+        /* the ellipsis stands for one int that is only used when the flags say so */
+        OcerzAbiVaList va;
+        uint64_t w = 0;
+        if (ocerz_abi_va_start(&e->sig, cpu, &va) == OCERZ_OK)
+            ocerz_abi_va_arg(&va, cpu, 'L', &w);   /* no narrowing: the slot may be a pointer (curl setopt) */
+        slots[nslots++] = w;
+    } else {
+        /* the format string is the last named argument (a pointer) */
+        int n = e->sig.nargs;
+        int fi = -1;
+        for (int i = n - 1; i >= 0; i--)
+            if (e->sig.arg[i] == 'p') { fi = i; break; }
+        if (fi < 0)
+            return OCERZ_EUNSUP;
+        const char *fmt = (const char *)(uintptr_t)call.x[va_int_arg_count(&e->sig, fi)];
+        if (!fmt)
+            return OCERZ_EUNSUP;
+
+        char classes[257];
+        const char *why = NULL;
+        int nc = ocerz_objc_format_classes(fmt, ANDROID_FMT_C, classes, sizeof classes, &why);
+        if (nc < 0 || nc > 256)
+            return OCERZ_EUNSUP;
+
+        OcerzAbiVaList va;
+        if (ocerz_abi_va_start(&e->sig, cpu, &va) != OCERZ_OK)
+            return OCERZ_EUNSUP;
+        for (int k = 0; k < nc; k++) {
+            char c = classes[k];
+            if (e->variadic == ANDROID_VA_SCANF)
+                c = 'p';   /* every scanf variadic argument is a pointer */
+            uint64_t w = 0;
+            if (ocerz_abi_va_arg(&va, cpu, c, &w) != OCERZ_OK)
+                return OCERZ_EUNSUP;
+            slots[nslots++] = w;
+        }
+    }
+
+    if (words + (size_t)nslots > sizeof stack / sizeof stack[0])
+        return OCERZ_EUNSUP;
+    memcpy(stack + words, slots, (size_t)nslots * 8);
+    words += (size_t)nslots;
+
+    uint64_t fpcr = ocerz_abi_round_swap(OCERZ_ABI_ROUND_NEAREST);
+    ocerz_abi_call_native(e->fn, call.x, call.v, stack, (uint64_t)words * 8, call.x8, call.rx, call.rv);
+    int err = errno;
+    ocerz_abi_round_swap(fpcr & OCERZ_ABI_ROUND_MASK);
+    ocerz_abi_write_result(&e->sig, cpu, &call);
+    ocerz_abi_release_owned(&call);
+    errno = err;
+    return OCERZ_OK;
+}
+
 /* The generic signature `l(LLLLLL)` hands the host six 64-bit integers.  A pointer
  * argument arrived as a guest address, and the host function needs a host address:
  * the notation's 'p' class does that (ocerz_g2h) but a generic signature has no 'p'.
@@ -212,6 +337,8 @@ int ocerz_android_bridge_call(int number, OcerzCPU *cpu)
     if (!e->have_sig || !e->fn)
         return OCERZ_EUNSUP;
 
+    if (e->variadic)
+        return android_variadic_call(e, cpu);
     if (is_generic_sig(e)) {
         /* guest address -> host address for each argument that is one; undo after */
         int conv = 0;
