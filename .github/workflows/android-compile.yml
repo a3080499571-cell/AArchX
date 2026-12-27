@@ -352,13 +352,33 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install clang, lld, qemu
+      - name: Install clang, lld, qemu, box64, FEX, cross86 deps
         run: |
           sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update || true
-          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends clang lld qemu-user-static || true
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            clang lld qemu-user-static box64 nasm pkg-config libssl-dev || true
           command -v ld64.lld || sudo ln -sf "$(command -v ld64.lld-18)" /usr/local/bin/ld64.lld || true
+          # rust for cross86 (Cargo.toml asks rust 1.93+)
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+          fi
+          . "$HOME/.cargo/env" 2>/dev/null || true
+          rustc --version || true
+          # FEX-static: single static-pie binary built from FEX-Emu/FEX (no rootfs / FEXServer needed)
+          mkdir -p "$PWD/tools-bin"
+          curl -fsSL --retry 3 -o "$PWD/tools-bin/FEX" \
+            "https://github.com/PeronGH/FEX-static/releases/latest/download/FEX-cortex-a72" || true
+          chmod +x "$PWD/tools-bin/FEX" 2>/dev/null || true
+          # cross86: build the Linux loader from source (pure Rust)
+          if git clone --depth 1 https://github.com/asLody/cross86.git "$PWD/cross86" 2>/dev/null; then
+            ( . "$HOME/.cargo/env" 2>/dev/null || true
+              cd "$PWD/cross86" && cargo build --release -p frontend-linux --bin loader-linux \
+                && cp target/release/loader-linux "$PWD/tools-bin/loader-linux" ) || true
+          fi
+          ls -la "$PWD/tools-bin" || true
+          box64 --version 2>&1 | head -1 || true
 
-      - name: Build the ARM64 Linux translator and run the CoreMark comparison
+      - name: Build the ARM64 Linux translator and run the six-way CoreMark comparison
         run: |
           set -e
           OUT="$PWD/bench-build"
@@ -373,11 +393,14 @@ jobs:
           clang -target aarch64-linux-gnu -march=armv8.1-a -shared -fPIC -o "$OUT/libocerz.so" "$OUT/obj"/*.o -lm
           IT="${{ github.event.inputs.bench_it }}"
           IT=${IT:-1000}
-          sh tests/bench/coremark/bench_local.sh "$IT" "$OUT/libocerz.so" | tee bench.txt
-          grep -q "CoreMark Size    : 666" bench.txt
-          grep -q "Iterations/Sec" bench.txt
+          export BOX64="$(command -v box64 || true)"
+          export FEX="$PWD/tools-bin/FEX"
+          export CROSS86="$PWD/tools-bin/loader-linux"
+          bash tests/bench/coremark/bench6.sh "$IT" "$OUT/libocerz.so" | tee bench6.txt
+          grep -q "CoreMark Size    : 666" bench6.txt
+          grep -q "Iterations/Sec" bench6.txt
           # the default JIT must validate (the hoist handoff bug used to corrupt crcstate)
-          test "$(grep -c 'crcstate      : 0x8e3a' bench.txt)" -ge 2
-          grep -q "Correct operation validated" bench.txt
+          test "$(grep -c 'crcstate      : 0x8e3a' bench6.txt)" -ge 2
+          grep -q "Correct operation validated" bench6.txt
           test -x "$OUT/libocerz.so"
           echo "COREMARK BENCH OK"
