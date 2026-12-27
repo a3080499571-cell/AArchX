@@ -273,6 +273,12 @@ jobs:
           "$OUT/test_objc_class" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_objc_class" | tee objc_class.txt
           grep -q "callbacks add=10(want 10) twice=14(want 14) plusOne=8(want 8)" objc_class.txt
           grep -q "\[exit code 0\] want 0" objc_class.txt
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_objc_cat" tests/android/test_objc_cat.c -ldl
+          "$OUT/test_objc_cat" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_objc_cat" | tee objc_cat.txt
+          grep -q "extra(7)=17 want 17" objc_cat.txt
+          grep -q "classExtra(7)=27 want 27" objc_cat.txt
+          grep -q "base(7)=9 want 9" objc_cat.txt
+          echo "OBJC CAT OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_mmapfile" tests/android/test_mmapfile.c -ldl
           "$OUT/test_mmapfile" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_mmapfile" | tee mmapfile.txt
           grep -q "exit 65" mmapfile.txt

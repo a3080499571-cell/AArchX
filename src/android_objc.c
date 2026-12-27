@@ -70,6 +70,10 @@ struct android_objc_host {
     int (*class_addMethod)(void *, void *, void *, const char *);
     int (*class_addIvar)(void *, const char *, size_t, uint8_t, const char *);
     void *(*class_getSuperclass)(void *);
+    void *(*class_replaceMethod)(void *, void *, void *, const char *);
+    int (*class_addProtocol)(void *, void *);
+    void *(*objc_getProtocol)(const char *);
+    void *(*objc_getClass)(const char *);
 };
 static struct android_objc_host g_host;
 static int g_host_ready;
@@ -93,6 +97,10 @@ static int host_ready(void)
     g_host.class_addMethod = find_host("_class_addMethod");
     g_host.class_addIvar = find_host("_class_addIvar");
     g_host.class_getSuperclass = find_host("_class_getSuperclass");
+    g_host.class_replaceMethod = find_host("_class_replaceMethod");
+    g_host.class_addProtocol = find_host("_class_addProtocol");
+    g_host.objc_getProtocol = find_host("_objc_getProtocol");
+    g_host.objc_getClass = find_host("_objc_getClass");
     g_host_ready = g_host.object_getClass && g_host.class_getInstanceMethod &&
                    g_host.method_getTypeEncoding;
     return g_host_ready;
@@ -344,6 +352,97 @@ int ocerz_android_objc_fix_selrefs(const char *path, uint64_t slide)
     return rewritten;
 }
 
+/* The address+size of one section of the image at `path`, or -1 when absent. */
+static int objc_find_section(const char *path, const char *want, uint64_t *addr, uint64_t *size)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    struct mach_header_64 mh;
+    if (read(fd, &mh, sizeof mh) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu) {
+        close(fd);
+        return -1;
+    }
+    uint8_t *cmds = (uint8_t *)malloc(mh.sizeofcmds);
+    if (!cmds) { close(fd); return -1; }
+    if (pread(fd, cmds, mh.sizeofcmds, (off_t)sizeof mh) != (ssize_t)mh.sizeofcmds) {
+        free(cmds); close(fd); return -1;
+    }
+    int found = -1;
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < mh.ncmds && found < 0; i++) {
+        if (at + 8 > mh.sizeofcmds) break;
+        uint32_t cmd, cmdsize;
+        memcpy(&cmd, cmds + at, 4);
+        memcpy(&cmdsize, cmds + at + 4, 4);
+        if (cmdsize < 8 || at + cmdsize > mh.sizeofcmds) break;
+        if (cmd == 0x19u && cmdsize >= sizeof(struct segment_command_64)) {
+            struct segment_command_64 sc;
+            memcpy(&sc, cmds + at, sizeof sc);
+            uint32_t so = at + (uint32_t)sizeof(struct segment_command_64);
+            for (uint32_t k = 0; k < sc.nsects && so + sizeof(struct section_64) <= at + cmdsize;
+                 k++, so += sizeof(struct section_64)) {
+                struct section_64 s;
+                memcpy(&s, cmds + so, sizeof s);
+                if (strncmp(s.sectname, want, sizeof s.sectname) == 0) {
+                    *addr = s.addr;
+                    *size = s.size;
+                    found = 0;
+                    break;
+                }
+            }
+        }
+        at += cmdsize;
+    }
+    free(cmds);
+    close(fd);
+    return found;
+}
+
+/* Add the protocols named in a guest protocol_list_t to `host_cls`.  A guest
+ * protocol_t starts with isa (word 0) then the name pointer (word 1), which is
+ * the layout the host runtime's RawObjcProtocol expects too; in identity mode
+ * the guest's own protocol_t is a pointer the host can read, so it goes to
+ * class_addProtocol as it is (the host copies nothing and only reads the
+ * name word and any adopted list).  In non-identity mode the name string is
+ * copied into host memory first. */
+static int g_proto_added;
+static const char *objc_guest_string(uint64_t gaddr);
+
+static void objc_add_protocols(void *host_cls, uint64_t list_addr)
+{
+    if (!host_cls || !list_addr || !g_host.class_addProtocol)
+        return;
+    if (!ocerz_addr_readable(list_addr))
+        return;
+    uint64_t count = ocerz_ld(list_addr, 8);
+    if (count > 4096)
+        count = 4096;
+    for (uint64_t i = 0; i < count; i++) {
+        uint64_t p = ocerz_ld(list_addr + 8 + i * 8, 8);
+        if (!p)
+            continue;
+        /* the protocol object itself: identity mode passes it straight through;
+         * otherwise (guest arena != host addresses) the host sees its copy */
+        if (ocerz_g2h(p) == (void *)(uintptr_t)p) {
+            if (g_host.class_addProtocol(host_cls, (void *)(uintptr_t)p))
+                g_proto_added++;
+        } else {
+            const char *name = objc_guest_string(ocerz_ld(p + 8, 8));
+            if (!name || !*name)
+                continue;
+            void *proto = g_host.objc_getProtocol ? g_host.objc_getProtocol(name) : NULL;
+            if (!proto) {
+                static char *(*keep)[256];
+                (void)keep;
+                continue;
+            }
+            if (g_host.class_addProtocol(host_cls, proto))
+                g_proto_added++;
+        }
+    }
+}
+
 /* ---- guest classes -------------------------------------------------------
    An x86_64 image's own Objective-C classes live in its __objc_classlist:
    class_t -> class_ro_t -> name / instance methods / ivars.  The host runtime
@@ -366,8 +465,10 @@ static const char *objc_guest_string(uint64_t gaddr)
     return (const char *)ocerz_g2h(gaddr);
 }
 
-/* Recreate one guest method list on a host class or metaclass. */
-static void objc_register_method_list(void *host_cls, uint64_t list_addr)
+/* Recreate one guest method list on a host class or metaclass.  `replace`
+ * uses class_replaceMethod: a category's method overrides the class's own of
+ * the same name and is added when the class has none, as natively. */
+static void objc_register_method_list_ex(void *host_cls, uint64_t list_addr, int replace)
 {
     if (!host_cls || !list_addr || !ocerz_addr_readable(list_addr))
         return;
@@ -396,8 +497,16 @@ static void objc_register_method_list(void *host_cls, uint64_t list_addr)
         void *callback = ocerz_abi_callback_intern(imp, notation);
         if (!callback)
             continue;
-        g_host.class_addMethod(host_cls, sel, callback, types);
+        if (replace && g_host.class_replaceMethod)
+            g_host.class_replaceMethod(host_cls, sel, callback, types);
+        else
+            g_host.class_addMethod(host_cls, sel, callback, types);
     }
+}
+
+static void objc_register_method_list(void *host_cls, uint64_t list_addr)
+{
+    objc_register_method_list_ex(host_cls, list_addr, 0);
 }
 
 /* Recreate the guest's ivars, skipping isa (the host class already has one). */
@@ -433,6 +542,9 @@ static int objc_class_index(const struct objc_class_entry *entries, int n, uint6
             return i;
     return -1;
 }
+
+static int objc_register_categories(const char *path, uint64_t slide,
+                                    struct objc_class_entry *entries, int n);
 
 static void *objc_register_one_class(struct objc_class_entry *entries, int n, int idx)
 {
@@ -488,14 +600,107 @@ static void *objc_register_one_class(struct objc_class_entry *entries, int n, in
         }
     }
     g_host.objc_registerClassPair(host);
+    {
+        uint64_t protos = ocerz_ld(data + 40, 8);
+        if (protos)
+            objc_add_protocols(host, protos);
+    }
     e->host = host;
     e->state = 2;
     return host;
 }
 
+/* Apply the image's categories (__objc_catlist, then __objc_catlist2) to the
+ * host classes they name: each instance method is class_replaceMethod on the
+ * class (adds when missing, overrides the class's own when present, as
+ * natively), class methods on the metaclass, and protocols through
+ * class_addProtocol.  The category's class word is either a guest class that
+ * the classlist pass just registered (matching a raw address in `entries`) or a
+ * bound host class object, passed straight to the runtime.  `entries` is the
+ * classlist table from the caller, still alive. */
+static int objc_register_categories(const char *path, uint64_t slide,
+                                    struct objc_class_entry *entries, int n)
+{
+    static const char *names[2] = { "__objc_catlist", "__objc_catlist2" };
+    int applied = 0;
+    for (int ni = 0; ni < 2; ni++) {
+        uint64_t addr = 0, size = 0;
+        if (objc_find_section(path, names[ni], &addr, &size) != 0 || size < 8)
+            continue;
+        addr += slide;
+        for (uint64_t off = 0; off + 8 <= size; off += 8) {
+            uint64_t cat = ocerz_ld(addr + off, 8);
+            if (!cat || !ocerz_addr_readable(cat + 48))
+                continue;
+            uint64_t cls_raw = ocerz_ld(cat + 8, 8);
+            if (!cls_raw)
+                continue;
+            void *cls = NULL;
+            int idx = objc_class_index(entries, n, cls_raw);
+            if (idx >= 0)
+                cls = entries[idx].host;
+            else
+                cls = (void *)(uintptr_t)cls_raw;   /* bound host class */
+            if (!cls)
+                continue;
+            uint64_t inst = ocerz_ld(cat + 16, 8);
+            uint64_t clasp = ocerz_ld(cat + 24, 8);
+            uint64_t protos = ocerz_ld(cat + 32, 8);
+            uint64_t props = ocerz_ld(cat + 40, 8);
+            (void)props;
+            if (inst)
+                objc_register_method_list_ex(cls, inst, 1);
+            if (clasp) {
+                void *meta = g_host.object_getClass(cls);
+                if (meta && meta != cls)
+                    objc_register_method_list_ex(meta, clasp, 1);
+            }
+            if (protos)
+                objc_add_protocols(cls, protos);
+            applied++;
+        }
+    }
+    return applied;
+}
+
 /* Recreate every guest class in the image's __objc_classlist in the host
    runtime.  Returns the number of classes registered, or 0 when there is no
    classlist / the host class APIs were not registered. */
+
+/* Rewrite the image's __objc_protorefs words (what @protocol(...) compiles to)
+ * to the host protocol of the same name when the host runtime has one; the
+ * guest's own protocol_t is left in place otherwise (in identity mode the
+ * runtime has been handed that pointer through class_addProtocol). */
+static int objc_fix_protorefs(const char *path, uint64_t slide)
+{
+    uint64_t addr = 0, size = 0;
+    if (!g_host.objc_getProtocol || objc_find_section(path, "__objc_protorefs", &addr, &size) != 0 || size < 8)
+        return 0;
+    addr += slide;
+    int fixed = 0;
+    for (uint64_t off = 0; off + 8 <= size; off += 8) {
+        uint64_t slot = addr + off;
+        if (!ocerz_addr_readable(slot + 8))
+            continue;
+        uint64_t g = ocerz_ld(slot, 8);
+        if (!g)
+            continue;
+        const char *name = objc_guest_string(ocerz_ld(g + 8, 8));
+        if (!name || !*name)
+            continue;
+        void *host = g_host.objc_getProtocol(name);
+        if (!host)
+            continue;
+        uint64_t w = (uint64_t)(uintptr_t)host;
+        if (w != g) {
+            uint64_t *p = (uint64_t *)ocerz_g2h(slot);
+            *p = w;
+            fixed++;
+        }
+    }
+    return fixed;
+}
+
 int ocerz_android_objc_register_classes(const char *path, uint64_t slide)
 {
     if (!path || !class_registration_ready())
@@ -567,6 +772,9 @@ int ocerz_android_objc_register_classes(const char *path, uint64_t slide)
     for (int i = 0; i < n; i++)
         if (objc_register_one_class(entries, n, i))
             registered++;
+    objc_register_categories(path, slide, entries, n);
+    objc_fix_protorefs(path, slide);
     free(entries);
     return registered;
 }
+
