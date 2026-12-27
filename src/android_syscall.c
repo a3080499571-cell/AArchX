@@ -26,6 +26,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -774,6 +775,86 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
         }
         case 6: {              /* close(fd) */
             int r = (int)syscall(SYS_close, (int)(int64_t)a[0]);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, (uint64_t)r);
+            break;
+        }
+        case 41: {             /* dup(fd) */
+            int r = (int)syscall(SYS_dup, (int)(int64_t)a[0]);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, (uint64_t)r);
+            break;
+        }
+        case 90: {             /* dup2(from, to) */
+            int r = (int)syscall(SYS_dup3, (int)(int64_t)a[0], (int)(int64_t)a[1], 0);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, (uint64_t)r);
+            break;
+        }
+        case 42: {             /* pipe(fd[2]) -- Darwin writes two 32-bit fds */
+            int fds[2];
+            if (pipe(fds) < 0) { ret_err(cpu, errno); break; }
+            if (a[0]) {
+                ocerz_st(a[0], 4, (uint64_t)(uint32_t)fds[0]);
+                ocerz_st(a[0] + 4, 4, (uint64_t)(uint32_t)fds[1]);
+            }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 20:               /* getpid() */
+            ret_ok(cpu, (uint64_t)getpid());
+            break;
+        case 39:               /* getppid() */
+            ret_ok(cpu, (uint64_t)getppid());
+            break;
+        case 24:               /* getuid() */
+            ret_ok(cpu, (uint64_t)getuid());
+            break;
+        case 25:               /* geteuid() */
+            ret_ok(cpu, (uint64_t)geteuid());
+            break;
+        case 47:               /* getgid() */
+            ret_ok(cpu, (uint64_t)getgid());
+            break;
+        case 43:               /* getegid() */
+            ret_ok(cpu, (uint64_t)getegid());
+            break;
+        case 89:               /* getdtablesize() */
+            ret_ok(cpu, 1024);
+            break;
+        case 116: {            /* gettimeofday(timeval*, timezone*) -- Darwin timeval */
+            struct timeval tv;
+            if (gettimeofday(&tv, NULL) < 0) { ret_err(cpu, errno); break; }
+            if (a[0]) {
+                ocerz_st(a[0], 8, (uint64_t)tv.tv_sec);
+                ocerz_st(a[0] + 8, 8, (uint64_t)tv.tv_usec);
+            }
+            if (a[1]) {
+                /* Darwin's struct timezone: two ints, minutes west of Greenwich */
+                ocerz_st(a[1], 4, 0);
+                ocerz_st(a[1] + 4, 4, 0);
+            }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 92: {             /* fcntl(fd, cmd, arg) */
+            int cmd = (int)a[1];
+            long r;
+            if (cmd == 3) {    /* F_GETFL = 3 on Darwin (same value as Linux) */
+                r = syscall(SYS_fcntl, (int)(int64_t)a[0], F_GETFL, 0);
+            } else if (cmd == 4) {  /* F_SETFL = 4 */
+                r = syscall(SYS_fcntl, (int)(int64_t)a[0], F_SETFL, (int)a[2]);
+            } else if (cmd == 1) {  /* F_DUPFD = 0 in Darwin?  F_DUPFD is 0 */
+                r = syscall(SYS_fcntl, (int)(int64_t)a[0], F_DUPFD, (int)a[2]);
+            } else {
+                r = syscall(SYS_fcntl, (int)(int64_t)a[0], cmd, a[2]);
+            }
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, (uint64_t)r);
+            break;
+        }
+        case 54: {             /* ioctl(fd, req, arg) -- pass through the common tty ones */
+            long r = syscall(SYS_ioctl, (int)(int64_t)a[0], (unsigned long)a[1], a[2]);
             if (r < 0) { ret_err(cpu, errno); break; }
             ret_ok(cpu, (uint64_t)r);
             break;
