@@ -62,6 +62,7 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_rebase_dylib tests/android/test_rebase_dylib.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_chained tests/android/test_chained.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_tls tests/android/test_tls.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_cache tests/android/test_cache.c -ldl
 
       - name: Inspect the shared library
         run: |
@@ -113,6 +114,7 @@ jobs:
             out/test_rebase_dylib
             out/test_chained
             out/test_tls
+            out/test_cache
             tests/android/data/x86_add3
             tests/android/data/x86_hello
             tests/android/data/x86_thr
@@ -142,6 +144,8 @@ jobs:
             tests/android/data/rebase_dylib
             tests/android/data/chained
             tests/android/data/tls
+            tests/android/data/loopbench
+            tests/android/data/manyblocks
 
   linux-arm-run:
     runs-on: ubuntu-24.04-arm
@@ -298,4 +302,17 @@ jobs:
           "$OUT/test_tls" "$OUT/libocerz.so" "$PWD/tests/android/data/tls/main_tls" | tee tls.txt
           grep -q "TLS OK" tls.txt
           echo "TLS OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_cache" tests/android/test_cache.c -ldl
+          OCERZ_IDENTITY=1 OCERZ_JIT_CODE_KB=65536 OCERZ_TCACHE=off "$OUT/test_cache" "$OUT/libocerz.so" "$PWD/tests/android/data/loopbench/x86_loop" | tee loop_off.txt
+          grep -q "CACHE-BENCH rc=" loop_off.txt
+          OCERZ_IDENTITY=1 OCERZ_JIT_CODE_KB=65536 "$OUT/test_cache" "$OUT/libocerz.so" "$PWD/tests/android/data/loopbench/x86_loop" | tee loop_on.txt
+          grep -q "CACHE-BENCH rc=" loop_on.txt
+          rm -rf "$OUT/tc-many"; : > "$OUT/tc-many.log"
+          OCERZ_IDENTITY=1 OCERZ_JIT_CODE_KB=65536 OCERZ_TCACHE_DIR="$OUT/tc-many" OCERZ_TCACHE_LOG="$OUT/tc-many.log" "$OUT/test_cache" "$OUT/libocerz.so" "$PWD/tests/android/data/manyblocks/x86_many" | tee many_cold.txt
+          grep -q "CACHE-BENCH rc=0" many_cold.txt
+          OCERZ_IDENTITY=1 OCERZ_JIT_CODE_KB=65536 OCERZ_TCACHE_DIR="$OUT/tc-many" OCERZ_TCACHE_LOG="$OUT/tc-many.log" "$OUT/test_cache" "$OUT/libocerz.so" "$PWD/tests/android/data/manyblocks/x86_many" | tee many_warm.txt
+          grep -q "CACHE-BENCH rc=0" many_warm.txt
+          grep -Eq "loaded=0 .*saved=[1-9]" "$OUT/tc-many.log"
+          grep -Eq "loaded=[1-9]" "$OUT/tc-many.log"
+          echo "CACHE OK"
           echo "OBJC CLASS OK"

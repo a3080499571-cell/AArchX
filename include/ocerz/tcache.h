@@ -72,6 +72,12 @@ typedef struct OcerzTcRecHead {
 int ocerz_tcache_mode(void);
 const OcerzTcRecHead *ocerz_tcache_find(uint64_t key);
 int ocerz_tcache_has(uint64_t key);
+
+#if !defined(__APPLE__)
+/* Android: make the host address range [lo, hi) of a loaded image eligible for
+   the disk translation cache (jit.c asks ocerz_cache_region). */
+void ocerz_android_tcache_add_image(uint64_t lo, uint64_t hi);
+#endif
 void ocerz_tcache_put(const OcerzTcRecHead *rec);
 void ocerz_tcache_flush(void);
 void ocerz_tcache_child(void);
