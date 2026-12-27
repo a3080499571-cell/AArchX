@@ -24,7 +24,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <netinet/in.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -247,6 +249,56 @@ static void write_darwin_stat(uint64_t gaddr, const struct stat *st)
         ocerz_st(gaddr + (uint64_t)i, 1, b[i]);
 }
 
+/* ---- network: Darwin socket numbers ---------------------------------------
+ * Darwin's BSD numbers: socket 97, connect 98, bind 104, listen 106, accept 30,
+ * sendto 133, recvfrom 29, getsockname 32, getpeername 31.
+ *
+ * The host fd returned by socket() is handed straight to the guest (as open()
+ * does): a fd number means the same thing on both sides.  What differs is
+ * sockaddr: Darwin puts a one-byte length before a one-byte family, Linux puts
+ * a 16-bit family at offset 0 -- the port and address sit at the same offsets
+ * after that, so the conversion moves the family and (for AF_INET6) the number
+ * itself: Darwin AF_INET6 is 30, Linux 10. */
+#define DARWIN_AF_INET6 30
+#define LINUX_AF_INET6 10
+
+static int af_to_host(int d) { return d == DARWIN_AF_INET6 ? LINUX_AF_INET6 : d; }
+static int af_to_darwin(int h) { return h == LINUX_AF_INET6 ? DARWIN_AF_INET6 : h; }
+
+static int sockaddr_to_host(uint64_t g, int len, struct sockaddr_storage *out, socklen_t *outlen)
+{
+    if (!g || len < 2 || len > (int)sizeof *out)
+        return EINVAL;
+    uint8_t b[sizeof *out];
+    memset(b, 0, sizeof b);
+    for (int i = 0; i < len; i++)
+        b[i] = (uint8_t)ocerz_ld(g + (uint64_t)i, 1);
+    memset(out, 0, sizeof *out);
+    memcpy(out, b, (size_t)len);
+    ((struct sockaddr *)out)->sa_family = (sa_family_t)af_to_host(b[1]);
+    *outlen = (socklen_t)len;
+    return 0;
+}
+
+/* Host sockaddr -> the guest's: length byte at 0, family byte at 1. */
+static int sockaddr_to_guest(uint64_t g, int maxlen, const struct sockaddr *sa, socklen_t len)
+{
+    if (!g || !sa || len < 2)
+        return 0;
+    if (len > maxlen)
+        len = (socklen_t)maxlen;
+    if (len > (socklen_t)sizeof(struct sockaddr_storage))
+        len = (socklen_t)sizeof(struct sockaddr_storage);
+    uint8_t b[sizeof(struct sockaddr_storage)];
+    memset(b, 0, sizeof b);
+    memcpy(b, sa, (size_t)len);
+    b[0] = (uint8_t)len;
+    b[1] = (uint8_t)af_to_darwin((int)sa->sa_family);
+    for (int i = 0; i < (int)len; i++)
+        ocerz_st(g + (uint64_t)i, 1, b[i]);
+    return 0;
+}
+
 int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
 {
     uint64_t rax = cpu->gpr[OCERZ_RAX];
@@ -456,6 +508,96 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             int r = (int)syscall(SYS_chdir, path);
             if (r < 0) { ret_err(cpu, errno); break; }
             ret_ok(cpu, 0);
+            break;
+        }
+        case 97: {             /* socket(domain, type, protocol) */
+            int r = (int)syscall(SYS_socket, af_to_host((int)a[0]), (int)a[1], (int)a[2]);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, (uint64_t)r);
+            break;
+        }
+        case 98: {             /* connect(fd, addr, len) */
+            struct sockaddr_storage ss;
+            socklen_t sl = 0;
+            int e = sockaddr_to_host(a[1], (int)a[2], &ss, &sl);
+            if (e) { ret_err(cpu, e); break; }
+            int r = (int)syscall(SYS_connect, (int)(int64_t)a[0], &ss, sl);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 104: {            /* bind(fd, addr, len) */
+            struct sockaddr_storage ss;
+            socklen_t sl = 0;
+            int e = sockaddr_to_host(a[1], (int)a[2], &ss, &sl);
+            if (e) { ret_err(cpu, e); break; }
+            int r = (int)syscall(SYS_bind, (int)(int64_t)a[0], &ss, sl);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 106: {            /* listen(fd, backlog) */
+            int r = (int)syscall(SYS_listen, (int)(int64_t)a[0], (int)a[1]);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 30: {             /* accept(fd, addr, lenp) */
+            struct sockaddr_storage ss;
+            socklen_t sl = (socklen_t)sizeof ss;
+            int r = (int)syscall(SYS_accept4, (int)(int64_t)a[0], &ss, &sl, SOCK_CLOEXEC);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            if (a[1] && a[2]) {
+                int gl = (int)ocerz_ld(a[2], 4);
+                sockaddr_to_guest(a[1], gl, (const struct sockaddr *)&ss, sl);
+                ocerz_st(a[2], 4, (uint64_t)sl);
+            }
+            ret_ok(cpu, (uint64_t)r);
+            break;
+        }
+        case 31:               /* getpeername(fd, addr, lenp) */
+        case 32: {             /* getsockname(fd, addr, lenp) */
+            struct sockaddr_storage ss;
+            socklen_t sl = (socklen_t)sizeof ss;
+            int r = (int)syscall(num == 31 ? SYS_getpeername : SYS_getsockname,
+                                 (int)(int64_t)a[0], &ss, &sl);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            if (a[1] && a[2]) {
+                int gl = (int)ocerz_ld(a[2], 4);
+                sockaddr_to_guest(a[1], gl, (const struct sockaddr *)&ss, sl);
+                ocerz_st(a[2], 4, (uint64_t)sl);
+            }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 133: {            /* sendto(fd, buf, len, flags, addr, addrlen) */
+            struct sockaddr_storage ss;
+            socklen_t sl = 0;
+            struct sockaddr *sa = NULL;
+            if (a[4] && a[5]) {
+                int e = sockaddr_to_host(a[4], (int)a[5], &ss, &sl);
+                if (e) { ret_err(cpu, e); break; }
+                sa = (struct sockaddr *)&ss;
+            }
+            long r = syscall(SYS_sendto, (int)(int64_t)a[0], guest_ptr(a[1]), (size_t)a[2],
+                             (int)a[3], sa, sl);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, (uint64_t)r);
+            break;
+        }
+        case 29: {             /* recvfrom(fd, buf, len, flags, addr, addrlen) */
+            struct sockaddr_storage ss;
+            socklen_t sl = (socklen_t)sizeof ss;
+            struct sockaddr *sa = (a[4] && a[5]) ? (struct sockaddr *)&ss : NULL;
+            long r = syscall(SYS_recvfrom, (int)(int64_t)a[0], guest_ptr(a[1]), (size_t)a[2],
+                             (int)a[3], sa, sa ? &sl : NULL);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            if (sa && a[4] && a[5]) {
+                int gl = (int)ocerz_ld(a[5], 4);
+                sockaddr_to_guest(a[4], gl, sa, sl);
+                ocerz_st(a[5], 4, (uint64_t)sl);
+            }
+            ret_ok(cpu, (uint64_t)r);
             break;
         }
         case 360:              /* bsdthread_create(func, funarg, stack, pth, flags) */
