@@ -1433,6 +1433,47 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             ret_ok(cpu, (uint64_t)r);
             break;
         }
+        case 117: {            /* getrusage(who, rusage) -- Darwin 64-bit struct rusage: two timevals (16 each), then 14 longs */
+            struct rusage ru;
+            int who = (int)(int64_t)a[0];
+            if (getrusage(who, &ru) < 0) { ret_err(cpu, errno); break; }
+            ocerz_st(a[1], 8, (uint64_t)ru.ru_utime.tv_sec);
+            ocerz_st(a[1] + 8, 8, (uint64_t)ru.ru_utime.tv_usec);
+            ocerz_st(a[1] + 16, 8, (uint64_t)ru.ru_stime.tv_sec);
+            ocerz_st(a[1] + 24, 8, (uint64_t)ru.ru_stime.tv_usec);
+            {
+                const long *rest = &ru.ru_maxrss;
+                for (int i = 0; i < 14 && i < (int)(sizeof ru / sizeof(long)) - 6; i++)
+                    ocerz_st(a[1] + 32 + (uint64_t)i * 8, 8, (uint64_t)(int64_t)rest[i]);
+            }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 138: {            /* utimes(path, times) -- two timevals (sec, usec) */
+            const char *path = (const char *)guest_ptr(a[0]);
+            struct timespec ts[2];
+            if (a[1]) {
+                ts[0].tv_sec = (time_t)ocerz_ld(a[1], 8);
+                ts[0].tv_nsec = (long)(ocerz_ld(a[1] + 8, 8) * 1000);
+                ts[1].tv_sec = (time_t)ocerz_ld(a[1] + 16, 8);
+                ts[1].tv_nsec = (long)(ocerz_ld(a[1] + 24, 8) * 1000);
+            }
+            if (utimensat(AT_FDCWD, path, a[1] ? ts : NULL, 0) < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 139: {            /* futimes(fd, times) */
+            struct timespec ts[2];
+            if (a[1]) {
+                ts[0].tv_sec = (time_t)ocerz_ld(a[1], 8);
+                ts[0].tv_nsec = (long)(ocerz_ld(a[1] + 8, 8) * 1000);
+                ts[1].tv_sec = (time_t)ocerz_ld(a[1] + 16, 8);
+                ts[1].tv_nsec = (long)(ocerz_ld(a[1] + 24, 8) * 1000);
+            }
+            if (futimens((int)(int64_t)a[0], a[1] ? ts : NULL) < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
         case 135: {            /* socketpair(domain, type, protocol, fds[2]) */
             int sv[2];
             int r = (int)syscall(SYS_socketpair, af_to_host((int)a[0]), (int)a[1], (int)a[2], sv);
