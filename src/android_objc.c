@@ -44,8 +44,12 @@
 #include "ocerz/abi.h"
 #include "ocerz/objcbridge.h"
 
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+#include "ocerz/android_compat.h"
 
 /* src/android_bridge.c */
 const void *ocerz_android_bridge_fn(int number);
@@ -148,15 +152,90 @@ int ocerz_android_objc_msgsend(OcerzCPU *cpu)
     return rc;
 }
 
+/* Register the Objective-C message bridge entry (the guest's objc_msgSend) in the bridge table, so an
+   import of _objc_msgSend binds to it.  Called by ocerz_android_run when the host runtime has its
+   reflection functions (the caller registered them on the bridge).  Returns the entry number or -1. */
+int ocerz_android_bridge_register_msgsend(const char *name);
+
+int ocerz_android_objc_register(void)
+{
+    if (!host_ready())
+        return -1;
+    int n = ocerz_android_bridge_lookup("_objc_msgSend");
+    if (n >= 0)
+        return n;
+    return ocerz_android_bridge_register_msgsend("_objc_msgSend");
+}
+
 /* Rewrite the __objc_selrefs of the image at `path` to the host runtime's
    interned selector pointers (sel_registerName of each name), so a selector the
    guest computed and one the host runtime holds compare equal by address.
    Returns the number of rewrites, or 0 when the image has no selrefs. */
-int ocerz_android_objc_fix_selrefs(const char *path);
+/* Rewrite the __objc_selrefs of the image at `path` to the host runtime's interned selector
+   pointers (sel_registerName of each name), so a selector the guest computed and one the host
+   runtime holds compare equal by address (a selector is compared by address by the runtime).
 
-int ocerz_android_objc_fix_selrefs(const char *path)
+   The image has been loaded already (ocerz_load_image): its sections are at img and the file's
+   section headers are read here again.  Only the pointer slots change; the names stay where the
+   image put them.
+
+   Returns the number of pointers rewritten; 0 when the image has no __objc_selrefs or the host
+   runtime's sel_registerName was not registered. */
+int ocerz_android_objc_fix_selrefs(const char *path, uint64_t slide)
 {
-    /* filled in once the image's section table is reachable from here */
-    (void)path;
-    return 0;
+    if (!path || !host_ready() || !g_host.sel_registerName)
+        return 0;
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    struct mach_header_64 mh;
+    if (read(fd, &mh, sizeof mh) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu)
+        { close(fd); return 0; }
+
+    int rewritten = 0;
+    uint8_t *cmds = (uint8_t *)malloc(mh.sizeofcmds);
+    if (!cmds) { close(fd); return 0; }
+    if (pread(fd, cmds, mh.sizeofcmds, (off_t)sizeof mh) != (ssize_t)mh.sizeofcmds) {
+        free(cmds); close(fd); return 0;
+    }
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < mh.ncmds; i++) {
+        if (at + 8 > mh.sizeofcmds) break;
+        uint32_t cmd, cmdsize;
+        memcpy(&cmd, cmds + at, 4);
+        memcpy(&cmdsize, cmds + at + 4, 4);
+        if (cmdsize < 8 || at + cmdsize > mh.sizeofcmds) break;
+        if (cmd == 0x19u /* LC_SEGMENT_64 */ && cmdsize >= sizeof(struct segment_command_64)) {
+            struct segment_command_64 sc;
+            memcpy(&sc, cmds + at, sizeof sc);
+            uint32_t so = at + (uint32_t)sizeof(struct segment_command_64);
+            for (uint32_t k = 0; k < sc.nsects && so + sizeof(struct section_64) <= at + cmdsize;
+                 k++, so += sizeof(struct section_64)) {
+                struct section_64 s;
+                memcpy(&s, cmds + so, sizeof s);
+                if (s.sectname[0] == '\0' || strncmp(s.sectname, "__objc_selrefs", 15) != 0)
+                    continue;
+                uint64_t base = s.addr + slide;
+                for (uint64_t off = 0; off + 8 <= s.size; off += 8) {
+                    uint64_t slot = base + off;
+                    if (!ocerz_addr_readable(slot))
+                        break;
+                    uint64_t name = ocerz_ld(slot, 8);
+                    if (!name || !ocerz_addr_readable(name))
+                        continue;
+                    const char *sname = (const char *)ocerz_g2h(name);
+                    void *sel = g_host.sel_registerName(sname);
+                    if (sel) {
+                        ocerz_st(slot, 8, (uint64_t)(uintptr_t)sel);
+                        rewritten++;
+                    }
+                }
+            }
+        }
+        at += cmdsize;
+    }
+    free(cmds);
+    close(fd);
+    return rewritten;
 }
