@@ -354,7 +354,7 @@
 #include "ocerz/m32.h"
 
 #include <dlfcn.h>
-#if !defined(__BIONIC__)
+#if !defined(__BIONIC__) || (defined(__ANDROID_API__) && __ANDROID_API__ >= 33)
 #include <execinfo.h>
 #endif
 #include <fcntl.h>
