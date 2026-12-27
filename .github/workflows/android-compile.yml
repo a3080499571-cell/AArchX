@@ -38,6 +38,7 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc tests/android/test_objc.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_fe tests/android/test_objc_fe.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_cls tests/android/test_objc_cls.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_order tests/android/test_objc_order.c -ldl
 
       - name: Inspect the shared library
         run: |
@@ -67,6 +68,7 @@ jobs:
             out/test_objc
             out/test_objc_fe
             out/test_objc_cls
+            out/test_objc_order
             tests/android/data/x86_add3
             tests/android/data/x86_hello
             tests/android/data/x86_thr
@@ -147,3 +149,7 @@ jobs:
           "$OUT/test_objc_cls" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_objc_cls" | tee objc_cls.txt
           grep -q "exit code 8" objc_cls.txt
           echo "OBJC CLS OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_objc_order" tests/android/test_objc_order.c -ldl
+          "$OUT/test_objc_order" "$PWD/tests/android/data/x86_objc" | tee objc_order.txt
+          grep -q "exit code 14" objc_order.txt
+          echo "OBJC ORDER OK"
