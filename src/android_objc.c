@@ -251,8 +251,13 @@ int ocerz_android_objc_msgsend(OcerzCPU *cpu)
 int ocerz_android_bridge_register_msgsend(const char *name);
 int ocerz_android_bridge_register_objc(const char *name, int kind);
 
+int ocerz_android_exc_register(void);
+
 int ocerz_android_objc_register(void)
 {
+    /* C++ / Objective-C exceptions need no ObjC runtime: register them first,
+       so an image that throws still unwinds when no host runtime is present. */
+    ocerz_android_exc_register();
     if (!host_ready())
         return -1;
     /* Always call: when the runtime has already registered _objc_msgSend as a plain function

@@ -63,6 +63,7 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_chained tests/android/test_chained.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_tls tests/android/test_tls.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_cache tests/android/test_cache.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_exc tests/android/test_exc.c -ldl
 
       - name: Inspect the shared library
         run: |
@@ -144,6 +145,10 @@ jobs:
             tests/android/data/rebase_dylib
             tests/android/data/chained
             tests/android/data/tls
+            tests/android/data/x86_exc
+            tests/android/data/x86_exc2
+            tests/android/data/x86_exc3
+            tests/android/data/x86_exc_objc
             tests/android/data/loopbench
             tests/android/data/manyblocks
 
@@ -298,6 +303,10 @@ jobs:
           "$OUT/test_chained" "$OUT/libocerz.so" "$PWD/tests/android/data/chained/main_chained" | tee chained.txt
           grep -q "CHAINED OK" chained.txt
           echo "CHAINED OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_exc" tests/android/test_exc.c -ldl
+          "$OUT/test_exc" "$OUT/libocerz.so" "$PWD/tests/android/data" | tee exc.txt
+          grep -q "EXC OK" exc.txt
+          echo "EXC OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_tls" tests/android/test_tls.c -ldl
           "$OUT/test_tls" "$OUT/libocerz.so" "$PWD/tests/android/data/tls/main_tls" | tee tls.txt
           grep -q "TLS OK" tls.txt

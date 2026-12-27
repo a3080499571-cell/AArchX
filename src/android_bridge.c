@@ -31,6 +31,12 @@
 #include "ocerz/interp.h"
 #include "ocerz/abi.h"
 #include "ocerz/mem.h"
+#include "ocerz/flags.h"
+#include "ocerz/android_compat.h"
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
 
 #include <errno.h>
 #include <stdlib.h>
@@ -47,6 +53,7 @@ struct android_bridge_entry {
     int objc_kind;       /* 0 none; 1 msgSend; 2 msgSendSuper; 3 msgSendSuper2; 4 msgSend_stret */
     int variadic;        /* 0 none, 1 one trailing int, 2 printf-style (format drives), 3 scanf-style (pointers) */
     int block_kind;      /* 0 none; 1 invoke trampoline, 2 _Block_copy/_objc_retainBlock, 3 _Block_object_assign */
+    int exc_kind;        /* 0 none; 1.. the exception bridge entries (android_exc_* below) */
 };
 
 static struct android_bridge_entry *g_entries;
@@ -391,6 +398,125 @@ static int is_generic_sig(const struct android_bridge_entry *e)
 
 static const int g_guest_arg_regs[6] = { OCERZ_RDI, OCERZ_RSI, OCERZ_RDX, OCERZ_RCX, OCERZ_R8, OCERZ_R9 };
 
+/* The exception bridge (defined at the end of this file): entry kinds. */
+#define ANDROID_EXC_CXA_ALLOC   1
+#define ANDROID_EXC_CXA_FREE    2
+#define ANDROID_EXC_CXA_THROW   3
+#define ANDROID_EXC_BEGIN_CATCH 4
+#define ANDROID_EXC_END_CATCH   5
+#define ANDROID_EXC_UNWIND_RESUME 6
+#define ANDROID_EXC_CXA_RETHROW 7
+#define ANDROID_EXC_OBJC_THROW  8
+#define ANDROID_EXC_OBJC_BEGIN  9
+#define ANDROID_EXC_OBJC_END    10
+#define ANDROID_EXC_PERSONALITY 11
+static int android_exc_dispatch(int kind, OcerzCPU *cpu);
+
+/* Register (or upgrade) one exception entry by symbol name.  An entry that
+   already exists under the name is turned into the exception one, because the
+   runtime registers its own (arm64) libc++abi symbols first and the guest's
+   import must not bind to those: the guest's frames are x86 frames. */
+static int exc_register(const char *name, int kind)
+{
+    if (entries_reserve() != 0)
+        return -1;
+    for (int i = 0; i < g_entries_n; i++)
+        if (g_entries[i].name && strcmp(g_entries[i].name, name) == 0) {
+            g_entries[i].exc_kind = kind;
+            g_entries[i].have_sig = 0;
+            g_entries[i].fn = NULL;
+            return i;
+        }
+    struct android_bridge_entry *e = &g_entries[g_entries_n];
+    memset(e, 0, sizeof *e);
+    e->name = strdup(name);
+    e->exc_kind = kind;
+    return g_entries_n++;
+}
+
+/* Itanium type_info objects for the fundamental types: the guest links
+   against __ZTIi and friends, and a catch (int) compares the thrown type_info
+   with it by name.  Layout (as libc++abi): vtable pointer, then the
+   null-terminated name string, both addressed by guest pointers. */
+static void exc_register_typeinfo(const char *sym, const char *name, size_t len)
+{
+    static uint64_t g_tvtable[2];   /* only its address matters to the guest */
+    uint64_t block = ocerz_map_anywhere(64, PROT_READ | PROT_WRITE);
+    if (!block)
+        return;
+    uint64_t name_g = block + 16;
+    for (size_t i = 0; i <= len; i++)
+        ocerz_st(name_g + i, 1, (uint64_t)(uint8_t)name[i]);
+    ocerz_st(block, 8, (uint64_t)(uintptr_t)&g_tvtable[2]);
+    uint64_t name_ptr = ocerz_ld(name_g, 8);   /* placeholder to keep order */
+    (void)name_ptr;
+    ocerz_st(block + 8, 8, name_g);
+    ocerz_android_bridge_register_data(sym, (const void *)(uintptr_t)block);
+}
+
+static void exc_register_fundamentals(void)
+{
+    static int done;
+    if (done)
+        return;
+    done = 1;
+    struct { const char *sym, *name; } tab[] = {
+        { "__ZTIv", "v" }, { "__ZTIb", "b" }, { "__ZTIc", "c" }, { "__ZTIa", "a" },
+        { "__ZTIh", "h" }, { "__ZTIs", "s" }, { "__ZTIt", "t" }, { "__ZTIi", "i" },
+        { "__ZTIj", "j" }, { "__ZTIl", "l" }, { "__ZTIm", "m" }, { "__ZTIx", "x" },
+        { "__ZTIy", "y" }, { "__ZTIf", "f" }, { "__ZTId", "d" }, { "__ZTIw", "w" },
+        { "__ZTIDn", "Dn" }, { "__ZTIPKc", "PKc" }, { "__ZTIPc", "Pc" },
+        { "__ZTIPKv", "PKv" }, { "__ZTIPv", "Pv" },
+    };
+    for (size_t i = 0; i < sizeof tab / sizeof tab[0]; i++)
+        exc_register_typeinfo(tab[i].sym, tab[i].name, strlen(tab[i].name));
+    /* the type_info vtable symbols: data, never called by this path, but the
+       guest's typeinfo objects hold a pointer to their first slot */
+    static uint64_t g_vtable[32];
+    static const char *names[] = {
+        "__ZTVN10__cxxabiv117__class_type_infoE",
+        "__ZTVN10__cxxabiv120__si_class_type_infoE",
+        "__ZTVN10__cxxabiv121__vmi_class_type_infoE",
+        "__ZTVN10__cxxabiv119__pointer_type_infoE",
+        "__ZTVN10__cxxabiv120__function_type_infoE",
+    };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        ocerz_android_bridge_register_data(names[i], &g_vtable[i]);
+    /* Objective-C: @catch (id) refers to _OBJC_EHTYPE_id: {vtable, name, cls} */
+    static uint64_t g_ehtype_id[3];
+    g_ehtype_id[1] = (uint64_t)(uintptr_t)"id";
+    ocerz_android_bridge_register_data("_OBJC_EHTYPE_id", g_ehtype_id);
+}
+
+/* Called from ocerz_android_objc_register (android_objc.c) on every run.  A
+   run starts from a clean exception state: the image may be a different one
+   than the last ocerz_android_run in this process. */
+static void exc_reset_state(void);
+
+int ocerz_android_exc_register(void)
+{
+    exc_reset_state();
+    exc_register_fundamentals();
+    int n = 0;
+    if (exc_register("___cxa_allocate_exception", ANDROID_EXC_CXA_ALLOC) >= 0) n++;
+    if (exc_register("___cxa_free_exception", ANDROID_EXC_CXA_FREE) >= 0) n++;
+    if (exc_register("___cxa_throw", ANDROID_EXC_CXA_THROW) >= 0) n++;
+    if (exc_register("___cxa_begin_catch", ANDROID_EXC_BEGIN_CATCH) >= 0) n++;
+    if (exc_register("___cxa_end_catch", ANDROID_EXC_END_CATCH) >= 0) n++;
+    if (exc_register("__Unwind_Resume", ANDROID_EXC_UNWIND_RESUME) >= 0) n++;
+    if (exc_register("___cxa_rethrow", ANDROID_EXC_CXA_RETHROW) >= 0) n++;
+    if (exc_register("_objc_exception_throw", ANDROID_EXC_OBJC_THROW) >= 0) n++;
+    if (exc_register("_objc_begin_catch", ANDROID_EXC_OBJC_BEGIN) >= 0) n++;
+    if (exc_register("_objc_end_catch", ANDROID_EXC_OBJC_END) >= 0) n++;
+    /* the guest never calls these: this file reads the tables itself.  They
+       are registered so a stray call answers CONTINUE_UNWIND (8) instead of
+       falling into an empty stub; if a guest had linked libc++abi's own
+       personality it would see the same thing this file computes. */
+    if (exc_register("___gxx_personality_v0", ANDROID_EXC_PERSONALITY) >= 0) n++;
+    if (exc_register("___objc_personality_v0", ANDROID_EXC_PERSONALITY) >= 0) n++;
+    return n;
+}
+
 int ocerz_android_bridge_call(int number, OcerzCPU *cpu)
 {
     if (number < 0 || number >= g_entries_n)
@@ -406,6 +532,8 @@ int ocerz_android_bridge_call(int number, OcerzCPU *cpu)
         default: return OCERZ_EUNSUP;
         }
     }
+    if (e->exc_kind)
+        return android_exc_dispatch(e->exc_kind, cpu);
     if (!e->have_sig || !e->fn)
         return OCERZ_EUNSUP;
 
@@ -448,4 +576,943 @@ int ocerz_android_bridge_call(int number, OcerzCPU *cpu)
     cpu->rip = saved_rip;
     cpu->gpr[OCERZ_RSP] = saved_rsp;
     return rc;
+}
+
+#define EXC_URC_NO_REASON 0
+#define EXC_URC_FOREIGN_EXCEPTION_CAUGHT 1
+#define EXC_URC_FATAL_PHASE1_ERROR 3
+#define EXC_URC_END_OF_STACK 5
+#define EXC_URC_HANDLER_FOUND 6
+#define EXC_URC_INSTALL_CONTEXT 7
+#define EXC_URC_CONTINUE_UNWIND 8
+
+#define EXC_CLASS_CXX 0x474e5543432b2b00ull   /* "GNUCC++\0" in little-endian bytes */
+
+struct exc_unwind {
+    uint64_t exception_class;
+    void (*exception_cleanup)(struct exc_unwind *, int);
+    uint64_t private_1;
+    uint64_t private_2;
+};
+
+/* __cxa_exception (Itanium ABI): unwindHeader first, the rest after it, so the
+ * thrown object follows the whole header. */
+struct exc_header {
+    struct exc_unwind unwindHeader;
+    void *exceptionType;
+    void (*exceptionDestructor)(void *);
+    void *unexpectedHandler;
+    void *terminateHandler;
+    struct exc_header *nextException;
+    int handlerCount;
+    int handlerSwitchValue;
+    const uint8_t *actionRecord;
+    const uint8_t *languageSpecificData;
+    void *catchTemp;
+    void *adjustedPtr;
+};
+
+#define EXC_HDR_SIZE 128u
+_Static_assert(sizeof(struct exc_header) <= EXC_HDR_SIZE, "header over 128 bytes");
+
+/* The ring of exception headers we have handed out.  The header pointer is the
+ * arena block base, the object pointer is base + EXC_HDR_SIZE. */
+struct exc_slot {
+    struct exc_header *h;   /* guest pointer to the header */
+    void *obj;              /* guest pointer to the object */
+    int live;
+    int is_objc;
+    void *objc_obj;
+    int64_t selector;
+};
+#define EXC_MAX 256
+/* guest pointer -> host view of the exception header (identity or arena mode) */
+#define EXC_H(p) ((struct exc_header *)ocerz_g2h((uint64_t)(uintptr_t)(p)))
+static struct exc_slot g_slots[EXC_MAX];
+static int g_slots_n;
+static struct exc_slot *g_current;   /* the exception being caught */
+static struct exc_slot *g_last;      /* the last one thrown (for _Unwind_Resume) */
+
+static struct exc_slot *slot_of_obj(void *obj)
+{
+    for (int i = 0; i < g_slots_n; i++)
+        if (g_slots[i].live && g_slots[i].obj == obj)
+            return &g_slots[i];
+    return NULL;
+}
+static struct exc_slot *slot_of_hdr(void *h)
+{
+    for (int i = 0; i < g_slots_n; i++)
+        if (g_slots[i].live && (void *)g_slots[i].h == h)
+            return &g_slots[i];
+    return NULL;
+}
+
+/* ---- reading the image's __unwind_info ---------------------------------- */
+
+struct exc_image {
+    uint64_t base;      /* the image's load address (mh_gaddr) */
+    uint64_t ui, ui_size;
+    int ready;
+};
+static struct exc_image g_img;
+
+/* Guest reads used by the unwinder: these tables are trusted but a corrupt or
+   wrong table must make the walk fail, never fault the host. */
+static uint32_t r32(uint64_t g) { return ocerz_addr_readable(g) ? (uint32_t)ocerz_ld(g, 4) : 0; }
+static uint16_t r16(uint64_t g) { return ocerz_addr_readable(g) ? (uint16_t)ocerz_ld(g, 2) : 0; }
+static uint8_t  r8(uint64_t g) { return ocerz_addr_readable(g) ? (uint8_t)ocerz_ld(g, 1) : 0; }
+
+static int find_section(const char *path, uint64_t slide, const char *want, uint64_t *addr,
+                        uint64_t *size)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    struct mach_header_64 mh;
+    if (read(fd, &mh, sizeof mh) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu) { close(fd); return 0; }
+    uint8_t *cmds = (uint8_t *)malloc(mh.sizeofcmds);
+    if (!cmds || pread(fd, cmds, mh.sizeofcmds, (off_t)sizeof mh) != (ssize_t)mh.sizeofcmds) {
+        free(cmds); close(fd); return 0;
+    }
+    close(fd);
+    int found = 0;
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < mh.ncmds && at + 8 <= mh.sizeofcmds; i++) {
+        uint32_t cmd, cs;
+        memcpy(&cmd, cmds + at, 4); memcpy(&cs, cmds + at + 4, 4);
+        if (cs < 8 || at + cs > mh.sizeofcmds) break;
+        if (cmd == 0x19u && cs >= sizeof(struct segment_command_64)) {
+            struct segment_command_64 sc;
+            memcpy(&sc, cmds + at, sizeof sc);
+            for (uint32_t k = 0; k < sc.nsects; k++) {
+                struct section_64 s;
+                uint32_t so = at + (uint32_t)sizeof(struct segment_command_64) + k * (uint32_t)sizeof s;
+                if (so + sizeof s > at + cs) break;
+                memcpy(&s, cmds + so, sizeof s);
+                if (strncmp(s.sectname, want, sizeof s.sectname) == 0) {
+                    *addr = s.addr + slide;
+                    *size = s.size;
+                    found = 1;
+                }
+            }
+        }
+        at += cs;
+    }
+    free(cmds);
+    return found;
+}
+
+static int image_ready(struct OcerzVM *vm)
+{
+    if (g_img.ready)
+        return 1;
+    if (!vm || !vm->image.path[0])
+        return 0;
+    g_img.base = vm->image.mh_gaddr;
+    if (!find_section(vm->image.path, vm->image.slide, "__unwind_info", &g_img.ui, &g_img.ui_size))
+        g_img.ui = 0;
+    g_img.ready = 1;
+    if (getenv("OCERZ_EXCLOG"))
+        fprintf(stderr, "ocerz: exc: image path=%s base=%#llx ui=%#llx size=%llu\n",
+                vm->image.path, (unsigned long long)g_img.base, (unsigned long long)g_img.ui,
+                (unsigned long long)g_img.ui_size);
+    return g_img.ui != 0;
+}
+
+struct exc_cu {
+    uint64_t start, end;
+    uint32_t enc;
+    uint64_t lsda;
+};
+
+static int compact_lookup(uint64_t pc, struct exc_cu *out)
+{
+    if (!g_img.ui)
+        return 0;
+    if (getenv("OCERZ_EXCLOG"))
+        fprintf(stderr, "ocerz: exc: lookup pc=%#llx base=%#llx\n", (unsigned long long)pc,
+                (unsigned long long)g_img.base);
+    uint64_t ui = g_img.ui;
+    uint32_t index_off = r32(ui + 20), index_cnt = r32(ui + 24);
+    if (index_cnt < 2)
+        return 0;
+    uint32_t target = (uint32_t)(pc - g_img.base);
+    uint32_t lo = 0, hi = index_cnt - 1;
+    while (lo + 1 < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        if (r32(ui + index_off + (uint64_t)mid * 12) <= target) lo = mid; else hi = mid;
+    }
+    uint32_t page_off = r32(ui + index_off + (uint64_t)lo * 12 + 4);
+    uint32_t page_base = r32(ui + index_off + (uint64_t)lo * 12);
+    if (getenv("OCERZ_EXCLOG"))
+        fprintf(stderr, "ocerz: exc: index_off=%#x cnt=%u lo=%u page_off=%#x page_base=%#x target=%#x\n",
+                index_off, index_cnt, lo, page_off, page_base, target);
+    if (page_off == 0 || page_base > target)
+        return 0;
+    uint64_t page = ui + (uint64_t)page_off;
+    uint32_t kind = r32(page);
+    if (getenv("OCERZ_EXCLOG"))
+        fprintf(stderr, "ocerz: exc: page=%#llx kind=%u\n", (unsigned long long)page, kind);
+    uint64_t entry_off, enc_off = 0;
+    uint32_t entry_cnt, enc_cnt = 0;
+    if (kind == 2) {
+        entry_off = page + r16(page + 4); entry_cnt = r16(page + 6);
+    } else if (kind == 3) {
+        entry_off = page + r16(page + 4); entry_cnt = r16(page + 6);
+        enc_off = page + r16(page + 8); enc_cnt = r16(page + 10);
+    } else {
+        return 0;
+    }
+    uint32_t common_off = r32(ui + 4), common_cnt = r32(ui + 8);
+    if (getenv("OCERZ_EXCLOG"))
+        fprintf(stderr, "ocerz: exc: entry_off=%#x entry_cnt=%u enc_off=%#x enc_cnt=%u common_off=%#x common_cnt=%u\n",
+                entry_off, entry_cnt, enc_off, enc_cnt, common_off, common_cnt);
+    int found = 0;
+    uint32_t f_off = 0, enc = 0;
+    for (uint32_t j = 0; j < entry_cnt; j++) {
+        uint32_t fo, e;
+        if (kind == 2) {
+            fo = r32(entry_off + (uint64_t)j * 8);
+            e = r32(entry_off + (uint64_t)j * 8 + 4);
+        } else {
+            if (getenv("OCERZ_EXCLOG"))
+                fprintf(stderr, "ocerz: exc: j=%u entry_off=%#llx\n", j, (unsigned long long)entry_off);
+            uint32_t w = r32(entry_off + (uint64_t)j * 4);
+            fo = page_base + (w & 0xffffffu);
+            uint32_t ei = w >> 24;
+            if (ei < common_cnt) e = r32(ui + common_off + (uint64_t)ei * 4);
+            else if (ei - common_cnt < enc_cnt) e = r32(enc_off + (uint64_t)(ei - common_cnt) * 4);
+            else e = 0;
+        }
+        if (fo <= target) { f_off = fo; enc = e; found = 1; }
+        else break;
+    }
+    if (!found)
+        return 0;
+    out->start = g_img.base + f_off;
+    out->enc = enc;
+    out->end = g_img.base + target + 0x1000;
+    out->lsda = 0;
+    uint32_t lsda_start = r32(ui + index_off + (uint64_t)lo * 12 + 8);
+    uint32_t lsda_end = r32(ui + index_off + (uint64_t)(lo + 1) * 12 + 8);
+    if ((enc & 0x40000000u) && lsda_end > lsda_start) {
+        for (uint32_t p = lsda_start; p + 8 <= lsda_end; p += 8) {
+            if (r32(ui + p) == f_off) { out->lsda = g_img.base + r32(ui + p + 4); break; }
+        }
+    }
+    return 1;
+}
+
+/* one compact step: regs = {rip, rsp, rbp, rbx, r12, r13, r14, r15} */
+static int step_frame(const struct exc_cu *cu, uint64_t regs[8])
+{
+    uint32_t enc = cu->enc;
+    uint32_t mode = enc & 0x0f000000u;
+    /* which[] maps the compact register number to our index:
+       0 none, 1 rbx, 2 r12, 3 r13, 4 r14, 5 r15, 6 rbp */
+    static const int which[7] = { 0, 3, 4, 5, 6, 7, 2 };
+    if (mode == 0x01000000u) {
+        uint32_t off = (enc & 0x00ff0000u) >> 16;
+        uint32_t loc = enc & 0x00007fffu;
+        uint64_t saved = regs[2] - 8 * off;
+        for (int i = 0; i < 5; i++) {
+            uint32_t r = loc & 7;
+            if (r >= 1 && r <= 6)
+                regs[which[r]] = ocerz_ld(saved + (uint64_t)i * 8, 8);
+            loc >>= 3;
+        }
+        uint64_t rbp = regs[2];
+        regs[2] = ocerz_ld(rbp, 8);
+        regs[0] = ocerz_ld(rbp + 8, 8);
+        regs[1] = rbp + 16;
+        return 1;
+    }
+    if (mode == 0x02000000u || mode == 0x03000000u) {
+        uint32_t stack_size = (enc & 0x00ff0000u) >> 16;
+        uint32_t adjust = (enc & 0x0000e000u) >> 13;
+        uint32_t regcount = (enc & 0x00001c00u) >> 10;
+        uint32_t perm = enc & 0x000003ffu;
+        uint32_t stackSize = stack_size * 8;
+        if (mode == 0x03000000u)
+            stackSize = r32(cu->start + stack_size) + 8 * adjust;
+        uint32_t permunreg[6] = {0};
+        uint32_t p = perm;
+        switch (regcount) {
+        case 6: permunreg[0]=p/120; p%=120; permunreg[1]=p/24; p%=24; permunreg[2]=p/6; p%=6;
+                permunreg[3]=p/2; p%=2; permunreg[4]=p; permunreg[5]=0; break;
+        case 5: permunreg[0]=p/120; p%=120; permunreg[1]=p/24; p%=24; permunreg[2]=p/6; p%=6;
+                permunreg[3]=p/2; p%=2; permunreg[4]=p; break;
+        case 4: permunreg[0]=p/60; p%=60; permunreg[1]=p/12; p%=12; permunreg[2]=p/3; p%=3;
+                permunreg[3]=p; break;
+        case 3: permunreg[0]=p/20; p%=20; permunreg[1]=p/4; p%=4; permunreg[2]=p; break;
+        case 2: permunreg[0]=p/5; p%=5; permunreg[1]=p; break;
+        case 1: permunreg[0]=p; break;
+        default: break;
+        }
+        int regsave[6] = {0};
+        int used[7] = {0};
+        for (uint32_t i = 0; i < regcount; i++) {
+            uint32_t renum = 0;
+            for (int u = 1; u < 7; u++) {
+                if (!used[u]) {
+                    if (renum == permunreg[i]) { regsave[i] = u; used[u] = 1; break; }
+                    renum++;
+                }
+            }
+        }
+        uint64_t saved = regs[1] + stackSize - 8 - 8 * regcount;
+        for (uint32_t i = 0; i < regcount; i++)
+            if (regsave[i] >= 1 && regsave[i] <= 6)
+                regs[which[regsave[i]]] = ocerz_ld(saved + (uint64_t)i * 8, 8);
+        regs[0] = ocerz_ld(saved, 8);
+        regs[1] = saved + 8;
+        return 1;
+    }
+    return 0;   /* DWARF-only entry: not supported (the linker did not produce one) */
+}
+
+/* ---- LSDA ---------------------------------------------------------------- */
+
+static int64_t rd_sleb(uint64_t *pg, uint64_t end)
+{
+    uint64_t a = *pg;
+    int64_t r = 0; int s = 0; uint8_t b;
+    do {
+        if (a >= end) break;
+        b = r8(a++);
+        if (s < 64) r |= (int64_t)(uint64_t)(b & 0x7f) << s;
+        s += 7;
+    } while (b & 0x80);
+    if (s < 64 && (b & 0x40)) r |= -(int64_t)1 << s;
+    *pg = a;
+    return r;
+}
+static uint64_t rd_uleb(uint64_t *pg, uint64_t end)
+{
+    uint64_t a = *pg, r = 0; int s = 0; uint8_t b;
+    do {
+        if (a >= end) break;
+        b = r8(a++);
+        if (s < 64) r |= (uint64_t)(b & 0x7f) << s;
+        s += 7;
+    } while (b & 0x80);
+    *pg = a;
+    return r;
+}
+
+/* DW_EH_PE encoded pointer at *pg: `at` is the address of the field (for
+ * pcrel), returns the value and advances *pg. */
+static uint64_t rd_ehptr(uint64_t *pg, uint64_t end, uint8_t enc)
+{
+    uint64_t at = *pg, v = 0;
+    switch (enc & 0x0f) {
+    case 0x00: case 0x04: v = ocerz_addr_readable(*pg) ? ocerz_ld(*pg, 8) : 0; *pg += 8; break;   /* absptr / udata8 */
+    case 0x0c: v = ocerz_addr_readable(*pg) ? ocerz_ld(*pg, 8) : 0; *pg += 8; break;              /* sdata8 */
+    case 0x03: case 0x0b: v = ocerz_addr_readable(*pg) ? ocerz_ld(*pg, 4) : 0; *pg += 4; break;   /* udata4 / sdata4 */
+    case 0x02: case 0x0a: v = ocerz_addr_readable(*pg) ? (uint64_t)ocerz_ld(*pg, 2) : 0; *pg += 2; break; /* udata2 / sdata2 */
+    case 0x01: v = rd_uleb(pg, end); break;
+    case 0x09: v = (uint64_t)rd_sleb(pg, end); break;
+    default: return 0;
+    }
+    if ((enc & 0x0f) == 0x0b || (enc & 0x0f) == 0x0a || (enc & 0x0f) == 0x0c) {
+        /* signed: sign-extend from its width */
+        if ((enc & 0x0f) == 0x0b) v = (uint64_t)(int64_t)(int32_t)(uint32_t)v;
+        else if ((enc & 0x0f) == 0x0a) v = (uint64_t)(int64_t)(int16_t)(uint16_t)v;
+    }
+    /* libcxxabi's readEncodedPointer: a zero raw value means "no pointer" (a
+       catch-all clause's type entry is 0) and is returned before the relative
+       base and the indirection are applied. */
+    if (v == 0)
+        return 0;
+    if ((enc & 0x70) == 0x10)        /* pcrel: from the field's own address */
+        v = (uint64_t)((int64_t)at + (int64_t)v);
+    if (enc & 0x80) {                 /* indirect: one guest word */
+        uint64_t slot = v;
+        v = (slot && ocerz_addr_readable(slot)) ? ocerz_ld(slot, 8) : 0;
+    }
+    return v;
+}
+
+static const char *tinfo_name(uint64_t ti)
+{
+    if (!ti || !ocerz_addr_readable(ti))
+        return NULL;
+    uint64_t n = ocerz_ld(ti + 8, 8);
+    if (!n || !ocerz_addr_readable(n))
+        return NULL;
+    return (const char *)ocerz_g2h(n);
+}
+
+/* Does a catch clause with type_info `catch_ti` catch a thrown type `thrown_ti`? */
+static int catch_matches(uint64_t catch_ti, uint64_t thrown_ti)
+{
+    if (!catch_ti || !thrown_ti)
+        return 0;
+    if (catch_ti == thrown_ti)
+        return 1;
+    const char *a = tinfo_name(catch_ti), *b = tinfo_name(thrown_ti);
+    if (getenv("OCERZ_EXCLOG"))
+        fprintf(stderr, "ocerz: exc: match catch_ti=%#llx(%s) vs thrown=%#llx(%s)\n",
+                (unsigned long long)catch_ti, a ? a : "?", (unsigned long long)thrown_ti, b ? b : "?");
+    return a && b && strcmp(a, b) == 0;
+}
+
+/* Scan the LSDA of one frame.  Returns 1 when a catch matches (*landing,
+ * *selector set), 2 for a cleanup landing pad (*landing set, selector 0),
+ * 0 for none.  `objc` makes every catch clause match (the ObjC runtime matches
+ * by class, which this minimal path does not do). */
+static int scan_lsda(uint64_t lsda, uint64_t func_start, uint32_t ip_off,
+                     uint64_t thrown_ti, int phase, int objc, uint64_t *landing,
+                     int64_t *selector)
+{
+    if (!lsda || !ocerz_addr_readable(lsda))
+        return 0;
+    uint64_t p = lsda;
+    uint8_t lp_enc = r8(p++);
+    uint64_t lp_start = func_start;
+    if (lp_enc != 0xff)
+        lp_start = rd_ehptr(&p, p + 16, lp_enc);
+    uint8_t ttype_enc = r8(p++);
+    uint64_t class_info = 0;
+    if (ttype_enc != 0xff) {
+        uint64_t off = rd_uleb(&p, p + 16);
+        class_info = p + off;
+    }
+    uint8_t cs_enc = r8(p++);
+    uint32_t cs_len = (uint32_t)rd_uleb(&p, p + 16);
+    uint64_t cs_start = p;
+    uint64_t cs_end = cs_start + cs_len;
+    uint64_t action_table = cs_end;
+    uint64_t q = cs_start;
+    while (q < cs_end) {
+        uint64_t start = rd_ehptr(&q, cs_end, cs_enc);
+        uint64_t length = rd_ehptr(&q, cs_end, cs_enc);
+        uint64_t lpad = rd_ehptr(&q, cs_end, cs_enc);
+        uint64_t act = rd_uleb(&q, cs_end);
+        if (!(start <= ip_off && ip_off < start + length))
+            continue;
+        if (!lpad)
+            return 0;
+        *landing = lp_start + lpad;
+        if (act == 0) {
+            *selector = 0;
+            return phase == 1 ? 0 : 2;
+        }
+        uint64_t a = action_table + (act - 1);
+        int has_cleanup = 0;
+        for (int guard = 0; guard < 64; guard++) {
+            uint64_t rec = a;
+            int64_t tt = rd_sleb(&a, cs_end + 4096);
+            if (tt > 0) {
+                uint64_t ti = 0;
+                if (class_info) {
+                    unsigned size = 1;
+                    switch (ttype_enc & 0x0f) {
+                    case 0x00: case 0x04: case 0x0c: size = 8; break;
+                    case 0x03: case 0x0b: size = 4; break;
+                    case 0x02: case 0x0a: size = 2; break;
+                    default: size = 1; break;
+                    }
+                    uint64_t tp = class_info - (uint64_t)tt * size;
+                    ti = ocerz_addr_readable(tp) ? rd_ehptr(&tp, class_info, ttype_enc) : 0;
+                }
+                if (phase == 1 && (objc || ti == 0 || catch_matches(ti, thrown_ti))) {
+                    *selector = tt;
+                    return 1;
+                }
+            } else if (tt == 0) {
+                has_cleanup = 1;
+            }
+            int64_t next = rd_sleb(&a, cs_end + 4096);
+            if (next == 0)
+                break;
+            a = rec + next;
+        }
+        if (phase == 2 && has_cleanup) {
+            *selector = 0;
+            return 2;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+/* ---- frames -------------------------------------------------------------- */
+
+struct exc_frame {
+    uint64_t rip, rsp, rbp, rbx, r12, r13, r14, r15;
+};
+static uint64_t g_regs[8];
+static int g_phase;
+static struct exc_frame g_cleanup;   /* where the last landed cleanup pad was */
+static uint64_t g_cleanup_lsda;
+static int g_cleanup_active;
+
+#define R_IDX_RIP 0
+#define R_IDX_RSP 1
+#define R_IDX_RBP 2
+#define R_IDX_RBX 3
+#define R_IDX_R12 4
+#define R_IDX_R13 5
+#define R_IDX_R14 6
+#define R_IDX_R15 7
+
+static void regs_from_frame(const struct exc_frame *f, uint64_t r[8])
+{
+    r[0]=f->rip; r[1]=f->rsp; r[2]=f->rbp; r[3]=f->rbx;
+    r[4]=f->r12; r[5]=f->r13; r[6]=f->r14; r[7]=f->r15;
+}
+static void frame_from_regs(const uint64_t r[8], struct exc_frame *f)
+{
+    f->rip=r[0]; f->rsp=r[1]; f->rbp=r[2]; f->rbx=r[3];
+    f->r12=r[4]; f->r13=r[5]; f->r14=r[6]; f->r15=r[7];
+}
+
+/* Find the catching frame above `start`.  Fills catcher / selector / pad. */
+static int find_catcher(const struct exc_frame *start, uint64_t thrown_ti, int objc,
+                        struct exc_frame *catcher, int64_t *sel, uint64_t *pad, uint64_t *pad_lsda)
+{
+    struct exc_frame f = *start;
+    for (int depth = 0; depth < 512; depth++) {
+        struct exc_cu cu;
+        if (!compact_lookup(f.rip - 1, &cu))
+            return 0;
+        if (cu.lsda) {
+            uint32_t ip_off = (uint32_t)((f.rip - 1) - cu.start);
+            uint64_t landing = 0;
+            int64_t selector = 0;
+            int r = scan_lsda(cu.lsda, cu.start, ip_off, thrown_ti, 1, objc, &landing, &selector);
+            if (r == 1) {
+                *catcher = f; *sel = selector; *pad = landing; *pad_lsda = cu.lsda;
+                return 1;
+            }
+        }
+        uint64_t r[8];
+        regs_from_frame(&f, r);
+        if (!step_frame(&cu, r))
+            return 0;
+        frame_from_regs(r, &f);
+        if (!f.rip)
+            return 0;
+    }
+    return 0;
+}
+
+static void enter_landing(OcerzCPU *cpu, const struct exc_frame *f, uint64_t pad,
+                          uint64_t exception, int64_t selector)
+{
+    cpu->rip = pad;
+    cpu->gpr[OCERZ_RSP] = f->rsp;
+    cpu->gpr[OCERZ_RBP] = f->rbp;
+    cpu->gpr[OCERZ_RBX] = f->rbx;
+    cpu->gpr[OCERZ_R12] = f->r12;
+    cpu->gpr[OCERZ_R13] = f->r13;
+    cpu->gpr[OCERZ_R14] = f->r14;
+    cpu->gpr[OCERZ_R15] = f->r15;
+    cpu->gpr[OCERZ_RAX] = exception;
+    cpu->gpr[OCERZ_RDX] = (uint64_t)selector;
+}
+
+/* The frame that called the throwing stub: the return address is on top of the
+ * guest's stack (the stub was entered by `call`, the syscall did not pop it). */
+static int frame_of_caller(OcerzCPU *cpu, struct exc_frame *f)
+{
+    uint64_t rsp = cpu->gpr[OCERZ_RSP];
+    if (!ocerz_addr_readable(rsp))
+        return 0;
+    f->rip = ocerz_ld(rsp, 8);
+    f->rsp = rsp + 8;
+    f->rbp = cpu->gpr[OCERZ_RBP];
+    f->rbx = cpu->gpr[OCERZ_RBX];
+    f->r12 = cpu->gpr[OCERZ_R12];
+    f->r13 = cpu->gpr[OCERZ_R13];
+    f->r14 = cpu->gpr[OCERZ_R14];
+    f->r15 = cpu->gpr[OCERZ_R15];
+    return f->rip != 0;
+}
+
+/* Look for a catching frame above `start` and enter it, or report uncaught. */
+/* ---- the two-phase unwind ------------------------------------------------
+ *
+ * Phase 1 (search): walk the frames from the throwing call site up to the
+ * first frame whose LSDA has a catch clause that matches the thrown type.
+ * That frame, its landing pad and its selector are remembered.
+ *
+ * Phase 2 (cleanup): walk again from the same starting frame; every frame
+ * between the throw and the catcher that has a cleanup landing pad (its action
+ * chain has a ttype 0 entry) is entered with selector 0: the pad runs its
+ * destructors and calls _Unwind_Resume, which continues the walk from the
+ * frame above the pad.  When the catcher is reached its landing pad is entered
+ * with the selector and the exception pointer in rax.
+ *
+ * With no cleanup pads in between (the common case) phase 2 goes straight to
+ * the catcher. */
+struct exc_where {
+    struct exc_frame f;
+    uint64_t pad, lsda;
+    int64_t sel;
+};
+
+static struct exc_frame g_catcher;      /* the catching frame (phase 1 result) */
+static uint64_t g_catcher_pad;
+static int64_t g_catcher_sel;
+static int g_have_catcher;
+static struct exc_frame g_resume_from;  /* frame to continue from after a cleanup pad */
+static struct exc_slot *g_unwinding;
+
+static int walk_frames(const struct exc_frame *start, uint64_t thrown_ti, int objc,
+                       int phase, struct exc_where *out)
+{
+    struct exc_frame f = *start;
+    for (int depth = 0; depth < 512; depth++) {
+        struct exc_cu cu;
+        if (!compact_lookup(f.rip - 1, &cu))
+            return 0;
+        if (cu.lsda) {
+            uint32_t ip_off = (uint32_t)((f.rip - 1) - cu.start);
+            uint64_t landing = 0;
+            int64_t selector = 0;
+            int r = scan_lsda(cu.lsda, cu.start, ip_off, thrown_ti, phase, objc,
+                              &landing, &selector);
+            if (r == 1 || (phase == 2 && r == 2)) {
+                out->f = f;
+                out->pad = landing;
+                out->lsda = cu.lsda;
+                out->sel = selector;
+                return 1;
+            }
+        }
+        uint64_t r[8];
+        regs_from_frame(&f, r);
+        if (!step_frame(&cu, r))
+            return 0;
+        frame_from_regs(r, &f);
+        if (!f.rip)
+            return 0;
+    }
+    return 0;
+}
+
+/* run phase 2 from `start`: enter the first cleanup pad below the catcher, or
+ * the catcher itself when there is none left */
+static int run_phase2(OcerzCPU *cpu, struct exc_slot *s, const struct exc_frame *start,
+                      uint64_t exception)
+{
+    struct exc_frame f = *start;
+    for (int depth = 0; depth < 512; depth++) {
+        if (f.rip == g_catcher.rip && f.rsp == g_catcher.rsp) {
+            /* the catcher: enter its landing pad */
+            EXC_H(s->h)->handlerSwitchValue = (int)g_catcher_sel;
+            if (!EXC_H(s->h)->adjustedPtr)
+                EXC_H(s->h)->adjustedPtr = s->objc_obj ? s->objc_obj : s->obj;
+            g_current = s;
+            if (getenv("OCERZ_EXCLOG"))
+                fprintf(stderr, "ocerz: exc: enter catcher rip=%#llx rsp=%#llx pad=%#llx sel=%lld\n",
+                        (unsigned long long)f.rip, (unsigned long long)f.rsp,
+                        (unsigned long long)g_catcher_pad, (long long)g_catcher_sel);
+            enter_landing(cpu, &g_catcher, g_catcher_pad, exception, g_catcher_sel);
+            g_have_catcher = 0;
+            g_unwinding = NULL;
+            return 0;
+        }
+        struct exc_cu cu;
+        if (!compact_lookup(f.rip - 1, &cu))
+            break;
+        if (cu.lsda) {
+            uint32_t ip_off = (uint32_t)((f.rip - 1) - cu.start);
+            uint64_t landing = 0;
+            int64_t selector = 0;
+            uint64_t ti = EXC_H(s->h)->exceptionType ? (uint64_t)(uintptr_t)EXC_H(s->h)->exceptionType : 0;
+            int r = scan_lsda(cu.lsda, cu.start, ip_off, ti, 2, s->is_objc, &landing, &selector);
+            if (r == 2) {
+                /* a cleanup landing pad: it will call _Unwind_Resume afterwards */
+                uint64_t rr[8];
+                regs_from_frame(&f, rr);
+                if (!step_frame(&cu, rr))
+                    break;
+                frame_from_regs(rr, &g_resume_from);
+                g_unwinding = s;
+                if (getenv("OCERZ_EXCLOG"))
+                    fprintf(stderr, "ocerz: exc: enter cleanup rip=%#llx rsp=%#llx pad=%#llx\n",
+                            (unsigned long long)f.rip, (unsigned long long)f.rsp,
+                            (unsigned long long)landing);
+                enter_landing(cpu, &f, landing, exception, 0);
+                return 0;
+            }
+        }
+        uint64_t r[8];
+        regs_from_frame(&f, r);
+        if (!step_frame(&cu, r))
+            break;
+        frame_from_regs(r, &f);
+        if (!f.rip)
+            break;
+    }
+    fprintf(stderr, "ocerz: exc: unwind lost the connection to its catcher\n");
+    return -1;
+}
+
+static int unwind_and_enter(OcerzCPU *cpu, struct exc_slot *s, const struct exc_frame *start,
+                            uint64_t exception)
+{
+    struct OcerzVM *vm = cpu->vm ? cpu->vm : ocerz_vm_process();
+    if (!image_ready(vm)) {
+        fprintf(stderr, "ocerz: exc: no __unwind_info in %s\n", vm ? vm->image.path : "?");
+        return -1;
+    }
+    uint64_t ti = EXC_H(s->h)->exceptionType ? (uint64_t)(uintptr_t)EXC_H(s->h)->exceptionType : 0;
+    struct exc_where w;
+    memset(&w, 0, sizeof w);
+    if (!walk_frames(start, ti, s->is_objc, 1, &w)) {
+        if (s->is_objc)
+            fprintf(stderr, "ocerz: exc: uncaught Objective-C exception %p at rip=%#llx\n",
+                    s->objc_obj, (unsigned long long)start->rip);
+        else {
+            const char *n = tinfo_name(ti);
+            fprintf(stderr, "ocerz: exc: uncaught C++ exception %s at rip=%#llx\n",
+                    n ? n : "?", (unsigned long long)start->rip);
+        }
+        return -1;
+    }
+    g_catcher = w.f;
+    g_catcher_pad = w.pad;
+    g_catcher_sel = w.sel;
+    g_have_catcher = 1;
+    g_unwinding = s;
+    EXC_H(s->h)->languageSpecificData = (const uint8_t *)(uintptr_t)w.lsda;
+    EXC_H(s->h)->adjustedPtr = s->objc_obj ? s->objc_obj : s->obj;
+    EXC_H(s->h)->handlerSwitchValue = (int)w.sel;
+    if (getenv("OCERZ_EXCLOG"))
+        fprintf(stderr, "ocerz: exc: catcher found: rip=%#llx rsp=%#llx pad=%#llx sel=%lld lsda=%#llx\n",
+                (unsigned long long)w.f.rip, (unsigned long long)w.f.rsp,
+                (unsigned long long)w.pad, (long long)w.sel, (unsigned long long)w.lsda);
+    return run_phase2(cpu, s, start, exception);
+}
+
+/* ---- bridge entry points ------------------------------------------------- */
+
+void *ocerz_android_cxa_allocate_exception(uint64_t size)
+{
+    struct exc_slot *s = NULL;
+    for (int i = 0; i < g_slots_n; i++)
+        if (!g_slots[i].live) { s = &g_slots[i]; break; }
+    if (!s && g_slots_n < EXC_MAX)
+        s = &g_slots[g_slots_n++];
+    if (!s)
+        return NULL;
+    uint64_t total = EXC_HDR_SIZE + (size < 16 ? 16 : size);
+    uint64_t base = ocerz_map_anywhere(total, PROT_READ | PROT_WRITE);
+    if (!base)
+        return NULL;
+    memset(s, 0, sizeof *s);
+    s->h = (struct exc_header *)(uintptr_t)base;
+    s->obj = (void *)(uintptr_t)(base + EXC_HDR_SIZE);
+    s->live = 1;
+    memset(EXC_H(s->h), 0, EXC_HDR_SIZE);
+    return s->obj;
+}
+
+void ocerz_android_cxa_free_exception(void *obj)
+{
+    struct exc_slot *s = slot_of_obj(obj);
+    if (!s) return;
+    s->live = 0;
+    if (g_current == s) g_current = NULL;
+}
+
+int ocerz_android_cxa_throw(OcerzCPU *cpu, void *thrown, void *tinfo)
+{
+    struct exc_slot *s = slot_of_obj(thrown);
+    if (!s) {
+        /* the guest threw an object not allocated by us: make a copy slot */
+        void *obj = ocerz_android_cxa_allocate_exception(16);
+        if (!obj) return -1;
+        s = slot_of_obj(obj);
+        s->obj = thrown;
+        EXC_H(s->h)->adjustedPtr = thrown;
+    }
+    EXC_H(s->h)->exceptionType = tinfo;
+    EXC_H(s->h)->unwindHeader.exception_class = EXC_CLASS_CXX;
+    EXC_H(s->h)->unwindHeader.exception_cleanup = NULL;
+    s->selector = -1;
+    s->is_objc = 0;
+    g_last = s;
+    struct exc_frame start;
+    if (!frame_of_caller(cpu, &start))
+        return -1;
+    if (getenv("OCERZ_EXCLOG"))
+        fprintf(stderr, "ocerz: exc: throw obj=%p tinfo=%p caller rip=%#llx rsp=%#llx rbp=%#llx image=%#llx ui=%#llx\n",
+                thrown, tinfo, (unsigned long long)start.rip, (unsigned long long)start.rsp,
+                (unsigned long long)start.rbp, (unsigned long long)g_img.base, (unsigned long long)g_img.ui);
+    return unwind_and_enter(cpu, s, &start, (uint64_t)(uintptr_t)thrown);
+}
+
+int ocerz_android_unwind_resume(OcerzCPU *cpu, void *exception)
+{
+    struct exc_slot *s = g_unwinding ? g_unwinding : (g_current ? g_current : g_last);
+    if (!s || !g_have_catcher)
+        return -1;
+    if (getenv("OCERZ_EXCLOG"))
+        fprintf(stderr, "ocerz: exc: _Unwind_Resume from rip=%#llx (resume frame rip=%#llx rsp=%#llx)\n",
+                (unsigned long long)cpu->rip, (unsigned long long)g_resume_from.rip,
+                (unsigned long long)g_resume_from.rsp);
+    return run_phase2(cpu, s, &g_resume_from, (uint64_t)(uintptr_t)exception);
+}
+
+void *ocerz_android_cxa_begin_catch(void *exception)
+{
+    struct exc_slot *s = NULL;
+    if (g_current && (g_current->obj == exception))
+        s = g_current;
+    if (s) {
+        EXC_H(s->h)->handlerCount++;
+        return EXC_H(s->h)->adjustedPtr ? EXC_H(s->h)->adjustedPtr : exception;
+    }
+    return exception;
+}
+
+void ocerz_android_cxa_end_catch(void)
+{
+    if (g_current) {
+        if (--EXC_H(g_current->h)->handlerCount <= 0) g_current = NULL;
+    }
+}
+
+int ocerz_android_cxa_rethrow(OcerzCPU *cpu)
+{
+    struct exc_slot *s = g_current ? g_current : g_last;
+    if (!s)
+        return -1;
+    struct exc_frame start;
+    if (!frame_of_caller(cpu, &start))
+        return -1;
+    /* the rethrow starts above the catch's landing pad, so the search begins at
+       the caller of __cxa_rethrow (the frame that called it) */
+    return unwind_and_enter(cpu, s, &start, (uint64_t)(uintptr_t)s->obj);
+}
+
+/* ---- Objective-C --------------------------------------------------------- */
+
+int ocerz_android_objc_exception_throw(OcerzCPU *cpu, void *obj)
+{
+    /* a minimal path: the thrown object is the ObjC id; the header is a C++
+       exception header with is_objc set so every @catch clause matches (the
+       real ObjC personality would compare classes through the runtime). */
+    void *ex = ocerz_android_cxa_allocate_exception(16);
+    if (!ex)
+        return -1;
+    struct exc_slot *s = slot_of_obj(ex);
+    s->is_objc = 1;
+    s->objc_obj = obj;
+    EXC_H(s->h)->exceptionType = NULL;
+    EXC_H(s->h)->adjustedPtr = obj;
+    EXC_H(s->h)->unwindHeader.exception_class = EXC_CLASS_CXX;
+    g_last = s;
+    struct exc_frame start;
+    if (!frame_of_caller(cpu, &start))
+        return -1;
+    return unwind_and_enter(cpu, s, &start, (uint64_t)(uintptr_t)obj);
+}
+
+void *ocerz_android_objc_begin_catch(void *ex)
+{
+    /* the landing pad gets the id we passed in rax for an Objective-C throw */
+    struct exc_slot *s = NULL;
+    for (int i = 0; i < g_slots_n; i++)
+        if (g_slots[i].live && g_slots[i].is_objc && g_slots[i].objc_obj == ex) {
+            s = &g_slots[i];
+            break;
+        }
+    if (!s)
+        s = slot_of_hdr(ex);
+    if (s) {
+        g_current = s;
+        EXC_H(s->h)->handlerCount++;
+        return s->objc_obj;
+    }
+    return ex;
+}
+
+void ocerz_android_objc_end_catch(void)
+{
+    if (g_current) {
+        if (--EXC_H(g_current->h)->handlerCount <= 0) g_current = NULL;
+    }
+}
+
+
+/* The dispatcher: reads the guest's argument registers (x86_64 SysV: rdi, rsi,
+   rdx, rcx, r8) and calls the implementation.  The bridge came in through a
+   syscall (class 3); cpu->rip is the instruction after the guest's `call` to
+   the stub, so the return address is on top of the guest stack. */
+static int android_exc_dispatch(int kind, OcerzCPU *cpu)
+{
+    uint64_t a = cpu->gpr[OCERZ_RDI], b = cpu->gpr[OCERZ_RSI], c = cpu->gpr[OCERZ_RDX];
+    switch (kind) {
+    case ANDROID_EXC_CXA_ALLOC: {
+        void *o = ocerz_android_cxa_allocate_exception(a);
+        cpu->gpr[OCERZ_RAX] = (uint64_t)(uintptr_t)o;
+        return OCERZ_STEP_OK;
+    }
+    case ANDROID_EXC_CXA_FREE:
+        ocerz_android_cxa_free_exception((void *)(uintptr_t)a);
+        return OCERZ_STEP_OK;
+    case ANDROID_EXC_CXA_THROW: {
+        int rc = ocerz_android_cxa_throw(cpu, (void *)(uintptr_t)a, (void *)(uintptr_t)b);
+        if (rc < 0) return OCERZ_STEP_FATAL;
+        return OCERZ_STEP_REDIRECT;
+    }
+    case ANDROID_EXC_BEGIN_CATCH: {
+        void *p = ocerz_android_cxa_begin_catch((void *)(uintptr_t)a);
+        cpu->gpr[OCERZ_RAX] = (uint64_t)(uintptr_t)p;
+        return OCERZ_STEP_OK;
+    }
+    case ANDROID_EXC_END_CATCH:
+        ocerz_android_cxa_end_catch();
+        return OCERZ_STEP_OK;
+    case ANDROID_EXC_UNWIND_RESUME: {
+        int rc = ocerz_android_unwind_resume(cpu, (void *)(uintptr_t)a);
+        if (rc < 0) return OCERZ_STEP_FATAL;
+        return OCERZ_STEP_REDIRECT;
+    }
+    case ANDROID_EXC_CXA_RETHROW: {
+        int rc = ocerz_android_cxa_rethrow(cpu);
+        if (rc < 0) return OCERZ_STEP_FATAL;
+        return OCERZ_STEP_REDIRECT;
+    }
+    case ANDROID_EXC_OBJC_THROW: {
+        int rc = ocerz_android_objc_exception_throw(cpu, (void *)(uintptr_t)a);
+        if (rc < 0) return OCERZ_STEP_FATAL;
+        return OCERZ_STEP_REDIRECT;
+    }
+    case ANDROID_EXC_OBJC_BEGIN: {
+        void *p = ocerz_android_objc_begin_catch((void *)(uintptr_t)a);
+        cpu->gpr[OCERZ_RAX] = (uint64_t)(uintptr_t)p;
+        return OCERZ_STEP_OK;
+    }
+    case ANDROID_EXC_OBJC_END:
+        ocerz_android_objc_end_catch();
+        return OCERZ_STEP_OK;
+    case ANDROID_EXC_PERSONALITY:
+        cpu->gpr[OCERZ_RAX] = 8;   /* _URC_CONTINUE_UNWIND */
+        return OCERZ_STEP_OK;
+    default:
+        return OCERZ_EUNSUP;
+    }
+}
+
+/* Called from ocerz_android_exc_register at the start of every run: the
+   exception image cache and the slot ring belong to one ocerz_android_run. */
+static void exc_reset_state(void)
+{
+    g_img.ready = 0;
+    g_img.ui = 0;
+    g_img.ui_size = 0;
+    g_img.base = 0;
+    g_slots_n = 0;
+    g_current = NULL;
+    g_last = NULL;
+    g_have_catcher = 0;
+    g_unwinding = NULL;
 }
