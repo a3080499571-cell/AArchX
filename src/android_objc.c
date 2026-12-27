@@ -77,6 +77,7 @@ struct android_objc_host {
 };
 static struct android_objc_host g_host;
 static int g_host_ready;
+void *ocerz_android_vm(void);   /* src/android_run.c */
 
 static void *find_host(const char *name)
 {
@@ -618,6 +619,111 @@ static void *objc_register_one_class(struct objc_class_entry *entries, int n, in
  * the classlist pass just registered (matching a raw address in `entries`) or a
  * bound host class object, passed straight to the runtime.  `entries` is the
  * classlist table from the caller, still alive. */
+/* Run the guest's +load methods: what the image's __objc_nlclslist names (the
+ * classes with a +load, since the compiler leaves classes that have none out
+ * of that list), then the categories __objc_nlcatlist names.  The runtime
+ * calls +load only for images dyld loaded, and the guest's x86 IMPs can be run
+ * through ocerz_vm_call now that the stack exists.  Nothing in the guest has
+ * run yet, so each method is entered the way the runtime enters it: receiver
+ * in rdi, selector in rsi, and the method's own IMP found in its method list
+ * (the class's, never a category's; a category's +load is on the category). */
+static int g_loads_ran;
+static void objc_run_one_load(OcerzVM *vm, uint64_t imp, void *recv, void *sel)
+{
+    if (!vm || !imp)
+        return;
+    uint64_t args[2] = { (uint64_t)(uintptr_t)recv, (uint64_t)(uintptr_t)sel };
+    ocerz_vm_call(vm, imp, args, 2, vm->stack_hi);
+}
+
+static uint64_t objc_find_method_imp(uint64_t list_addr, const char *want, uint64_t *types_out)
+{
+    if (!list_addr || !ocerz_addr_readable(list_addr))
+        return 0;
+    uint32_t entsize_flags = (uint32_t)ocerz_ld(list_addr, 4);
+    uint32_t count = (uint32_t)ocerz_ld(list_addr + 4, 4);
+    uint32_t entsize = entsize_flags & ~3u;
+    if (entsize < 24u)
+        entsize = 24u;
+    if (count > 4096u)
+        count = 4096u;
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t e = list_addr + 8 + (uint64_t)i * entsize;
+        if (!ocerz_addr_readable(e + 24))
+            break;
+        const char *name = objc_guest_string(ocerz_ld(e, 8));
+        if (name && strcmp(name, want) == 0) {
+            if (types_out)
+                *types_out = ocerz_ld(e + 8, 8);
+            return ocerz_ld(e + 16, 8);
+        }
+    }
+    return 0;
+}
+
+/* Run the +load methods of the classes in __objc_nlclslist and the categories
+ * in __objc_nlcatlist.  `entries` maps the classlist raw addresses to host
+ * classes.  Returns the number run, or 0 when the image has no such section. */
+int ocerz_android_objc_run_loads(const char *path, uint64_t slide)
+{
+    if (g_loads_ran || !path)
+        return 0;
+    OcerzVM *vm = (OcerzVM *)ocerz_android_vm();
+    if (!vm || !host_ready())
+        return 0;
+    g_loads_ran = 1;
+    int ran = 0;
+    void *sel = g_host.sel_registerName ? g_host.sel_registerName("load") : NULL;
+    if (!sel)
+        return 0;
+    /* classes: __objc_nlclslist holds pointers to the class objects; the +load
+       IMP is in class_ro_t -> base_methods (offset 32), the same layout as the
+       class registrar reads. */
+    uint64_t addr = 0, size = 0;
+    if (objc_find_section(path, "__objc_nlclslist", &addr, &size) == 0 && size >= 8) {
+        addr += slide;
+        for (uint64_t off = 0; off + 8 <= size; off += 8) {
+            uint64_t raw = ocerz_ld(addr + off, 8);
+            if (!raw || !ocerz_addr_readable(raw + 40))
+                continue;
+            uint64_t data = ocerz_ld(raw + 32, 8) & ~7ULL;
+            if (!data || !ocerz_addr_readable(data + 80))
+                continue;
+            uint64_t imp = objc_find_method_imp(ocerz_ld(data + 32, 8), "load", NULL);
+            if (!imp) {
+                uint64_t meta = ocerz_ld(raw, 8);
+                if (meta && ocerz_addr_readable(meta + 40)) {
+                    uint64_t md = ocerz_ld(meta + 32, 8) & ~7ULL;
+                    if (md && ocerz_addr_readable(md + 80))
+                        imp = objc_find_method_imp(ocerz_ld(md + 32, 8), "load", NULL);
+                }
+            }
+            if (imp) {
+                objc_run_one_load(vm, imp, (void *)(uintptr_t)raw, sel);
+                ran++;
+            }
+        }
+    }
+    /* categories: __objc_nlcatlist holds pointers to category_t; a category's
+       +load is in its class_methods (offset 24) list. */
+    addr = 0; size = 0;
+    if (objc_find_section(path, "__objc_nlcatlist", &addr, &size) == 0 && size >= 8) {
+        addr += slide;
+        for (uint64_t off = 0; off + 8 <= size; off += 8) {
+            uint64_t cat = ocerz_ld(addr + off, 8);
+            if (!cat || !ocerz_addr_readable(cat + 56))
+                continue;
+            uint64_t classm = ocerz_ld(cat + 24, 8);
+            uint64_t imp = objc_find_method_imp(classm, "load", NULL);
+            if (imp) {
+                objc_run_one_load(vm, imp, (void *)(uintptr_t)ocerz_ld(cat + 8, 8), sel);
+                ran++;
+            }
+        }
+    }
+    return ran;
+}
+
 static int objc_register_categories(const char *path, uint64_t slide,
                                     struct objc_class_entry *entries, int n)
 {
