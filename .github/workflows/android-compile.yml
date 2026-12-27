@@ -43,6 +43,10 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_io tests/android/test_io.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_ptr2 tests/android/test_ptr2.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_dylib_run tests/android/test_dylib_run.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -c tests/android/src/host_vfmt_stub.s -o out/host_vfmt_stub.o
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_vararg tests/android/test_vararg.c out/host_vfmt_stub.o -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -c tests/android/src/host_va1_stub.s -o out/host_va1_stub.o
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_va1 tests/android/test_va1.c out/host_va1_stub.o -ldl
 
       - name: Inspect the shared library
         run: |
@@ -77,6 +81,8 @@ jobs:
             out/test_io
             out/test_ptr2
             out/test_dylib_run
+            out/test_vararg
+            out/test_va1
             tests/android/data/x86_add3
             tests/android/data/x86_hello
             tests/android/data/x86_thr
@@ -89,6 +95,8 @@ jobs:
             tests/android/data/x86_io
             tests/android/data/x86_ptrtest
             tests/android/data/dytest
+            tests/android/data/x86_vararg
+            tests/android/data/x86_va1
 
   linux-arm-run:
     runs-on: ubuntu-24.04-arm
@@ -184,3 +192,13 @@ jobs:
           "$OUT/test_dylib_run" "$OUT/libocerz.so" "$PWD/tests/android/data/dytest/main_dylib" | tee dylib.txt
           grep -q "exit 42" dylib.txt
           echo "DYLIB OK"
+          clang -target aarch64-linux-gnu -O2 -c tests/android/src/host_vfmt_stub.s -o "$OUT/host_vfmt_stub.o"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_vararg" tests/android/test_vararg.c "$OUT/host_vfmt_stub.o" -ldl
+          "$OUT/test_vararg" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_vararg" | tee vararg.txt
+          grep -q "exit 4" vararg.txt
+          echo "VARARG OK"
+          clang -target aarch64-linux-gnu -O2 -c tests/android/src/host_va1_stub.s -o "$OUT/host_va1_stub.o"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_va1" tests/android/test_va1.c "$OUT/host_va1_stub.o" -ldl
+          "$OUT/test_va1" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_va1" | tee va1.txt
+          grep -q "exit 169" va1.txt
+          echo "VA1 OK"
