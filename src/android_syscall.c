@@ -1074,15 +1074,19 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             ret_ok(cpu, 0);
             break;
         }
-        case 500: {            /* getentropy(buf, len) -- may be done in chunks of 256 */
+        case 500: {            /* getentropy(buf, len) -- read from /dev/urandom (bionic has no getentropy
+                                   before API 28, and the NDK target here is 24) */
+            if (a[1] > 256) { ret_err(cpu, EIO); break; }
+            int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+            if (fd < 0) { ret_err(cpu, errno); break; }
             uint64_t done = 0;
             int e = 0;
             while (done < a[1]) {
-                size_t n = (size_t)(a[1] - done) > 256 ? 256 : (size_t)(a[1] - done);
-                int r = getentropy((char *)guest_ptr(a[0] + done), n);
-                if (r < 0) { e = errno; break; }
-                done += n;
+                ssize_t n = read(fd, (char *)guest_ptr(a[0] + done), (size_t)(a[1] - done));
+                if (n <= 0) { e = n < 0 ? errno : EIO; break; }
+                done += (uint64_t)n;
             }
+            close(fd);
             if (e) { ret_err(cpu, e); break; }
             ret_ok(cpu, 0);
             break;
