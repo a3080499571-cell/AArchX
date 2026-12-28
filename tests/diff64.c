@@ -85,6 +85,8 @@ static int run_side(int use_jit, uint64_t page_addr, const unsigned long long *i
     else {
         while (cpu->rip != DONE && steps < 16) {
             rc = use_jit ? ocerz_jit_step(&g_vm, cpu) : ocerz_interp_step(&g_vm, cpu);
+            if (use_jit && rc == OCERZ_EUNSUP)   /* what vm.c's dispatcher does */
+                rc = ocerz_interp_step(&g_vm, cpu);
             steps++;
             if (rc != OCERZ_STEP_OK) break;
         }
@@ -132,6 +134,21 @@ int main(int argc, char **argv)
         while (*p == ' ') p++; iflag = strtoull(p, &end, 10); p = end;
         while (*p == ' ') p++; imemp = strtoull(p, &end, 10); p = end;
         while (*p == ' ') p++; imemv = strtoull(p, &end, 10); p = end;
+        /* the trailing field is the dataset's exception_kind ('-' for a normal
+           outcome).  An exception row has no final state to compare; the
+           interp and JIT legitimately stop differently (e.g. syscall), so
+           those rows are not a diff64 case. */
+        {
+            char *last = NULL;
+            for (char *q = p; *q; q++)
+                if (*q != ' ' && *q != '\n' && *q != '\t' &&
+                    (q == p || q[-1] == ' ' || q[-1] == '\t'))
+                    last = q;
+            if (last && *last != '-' && *last != '\n') {
+                skipped++;
+                continue;
+            }
+        }
         (void)undef;
 
         if (tcid != last_tcid) {
@@ -160,9 +177,14 @@ int main(int argc, char **argv)
             continue;
         }
         total++;
+        /* undefined_flags mask from the dataset: bits CF,PF,AF,ZF,SF,OF (0..5).
+           Flags the ISA leaves undefined are not compared. */
+        uint64_t fbits[6] = { OCERZ_CF, OCERZ_PF, OCERZ_AF, OCERZ_ZF, OCERZ_SF, OCERZ_OF };
+        uint64_t fmask = 0;
+        for (int i = 0; i < 6; i++) if (!(undef & (1ull << i))) fmask |= fbits[i];
         int bad = 0;
         for (int i = 0; i < 16; i++) if (a.gpr[i] != b.gpr[i]) bad = 1;
-        if (a.rflags != b.rflags || a.rip != b.rip || memcmp(a.mem, b.mem, 16)) bad = 1;
+        if (((a.rflags ^ b.rflags) & fmask) || a.rip != b.rip || memcmp(a.mem, b.mem, 16)) bad = 1;
         if (bad) {
             diff++;
             if (diff <= 30) {
