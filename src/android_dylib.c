@@ -33,6 +33,8 @@
 int ocerz_android_bind_imports_at(const char *path, uint64_t slide, int *unknown_out);
 int ocerz_android_objc_register_classes(const char *path, uint64_t slide);
 int ocerz_android_objc_fix_selrefs(const char *path, uint64_t slide);
+int ocerz_android_objc_run_loads(const char *path, uint64_t slide);
+int ocerz_android_run_init_funcs(const char *path, uint64_t slide);
 
 #define ANDROID_DYLIB_MAX 32
 #define ANDROID_DYLIB_SYM_MAX 65536
@@ -40,6 +42,7 @@ int ocerz_android_objc_fix_selrefs(const char *path, uint64_t slide);
 struct android_dylib {
     char path[1024];
     uint64_t load_base;
+    uint64_t slide;
     uint64_t lo, hi;
 };
 static struct android_dylib g_dylibs[ANDROID_DYLIB_MAX];
@@ -342,6 +345,7 @@ static int load_one_dylib(const char *path, int depth, int *loaded)
     struct android_dylib *d = &g_dylibs[g_dylibs_n++];
     snprintf(d->path, sizeof d->path, "%s", path);
     d->load_base = img.load_base;
+    d->slide = img.slide;
     d->lo = img.vmaddr_lo;
     d->hi = img.vmaddr_hi;
     add_exports(path, img.load_base);
@@ -436,4 +440,20 @@ int ocerz_android_load_dylibs(const char *main_path)
     load_dylib_deps(main_path, dir, 0, &loaded);
     fprintf(stderr, "ocerz: %d dylibs loaded, %d exports indexed\n", g_dylibs_n, g_syms_n);
     return loaded;
+}
+
+/* Run the loaded dylibs' Objective-C +load methods and C++ static constructors.
+ * dyld runs a dependency's initializers before the image that names it; the
+ * loader appended a dependency after its parent, so walk the list backwards.
+ * Called from ocerz_android_run after ocerz_setup_stack (guest code runs here,
+ * so the stack must exist and the ObjC msgSend bridge entries must be
+ * registered already).  A dylib's +load and constructors used to be skipped
+ * (only the main image's ran), so a framework that registers itself in +load
+ * or a static constructor never did. */
+void ocerz_android_dylib_run_inits(void)
+{
+    for (int i = g_dylibs_n - 1; i >= 0; i--)
+        ocerz_android_objc_run_loads(g_dylibs[i].path, g_dylibs[i].slide);
+    for (int i = g_dylibs_n - 1; i >= 0; i--)
+        ocerz_android_run_init_funcs(g_dylibs[i].path, g_dylibs[i].slide);
 }

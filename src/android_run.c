@@ -95,6 +95,7 @@ int ocerz_android_load_dylibs(const char *main_path);
 int ocerz_android_objc_register(void);
 int ocerz_android_objc_register_classes(const char *path, uint64_t slide);
 int ocerz_android_objc_run_loads(const char *path, uint64_t slide);
+void ocerz_android_dylib_run_inits(void);
 
 /* Run the image's C++ static constructors: the function pointers in every
  * __mod_init_func section (S_MOD_INIT_FUNC_POINTERS, type 9) and the offsets
@@ -103,9 +104,9 @@ int ocerz_android_objc_run_loads(const char *path, uint64_t slide);
  * +load methods; nothing in the Android port did, so every C++ global with a
  * constructor (an iostream, a std::string, a table) came up zeroed and a
  * program that used it faulted or misbehaved.  Order: the image's sections in
- * header order, entries in order; a dylib's constructors are not run (the
- * dylib path only registers ObjC content). */
-static int android_run_init_funcs(const char *path, uint64_t slide)
+ * header order, entries in order.  Exported: the dylib loader calls it too
+ * (ocerz_android_dylib_run_inits). */
+int ocerz_android_run_init_funcs(const char *path, uint64_t slide)
 {
     int fd = open(path, O_RDONLY);
     if (fd < 0)
@@ -304,12 +305,14 @@ int ocerz_android_run(const char *path, int argc, char **argv, char **envp)
     if (ocerz_setup_stack(&g_vm, &g_vm.image, argc, argv, envp) != OCERZ_OK)
         return -4;
     {
-        /* the image's +load methods run after every load-time image is defined
-           and its classes/categories are registered, before main, as dyld does */
+        /* each dylib's +load methods and static constructors first (dependency
+           before dependent), then the main image's +load and constructors,
+           before main -- as dyld does */
+        ocerz_android_dylib_run_inits();
         int nl = ocerz_android_objc_run_loads(path, g_vm.image.slide);
         if (nl > 0)
             fprintf(stderr, "ocerz: objc +load methods run: %d\n", nl);
-        int ni = android_run_init_funcs(path, g_vm.image.slide);
+        int ni = ocerz_android_run_init_funcs(path, g_vm.image.slide);
         if (ni > 0)
             fprintf(stderr, "ocerz: C++ static initializers run: %d\n", ni);
     }
