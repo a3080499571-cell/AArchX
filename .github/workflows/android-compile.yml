@@ -138,6 +138,7 @@ jobs:
             tests/android/data/x86_io
             tests/android/data/x86_ptrtest
             tests/android/data/dytest
+            tests/android/data/rpattest
             tests/android/data/x86_vararg
             tests/android/data/x86_va1
             tests/android/data/x86_objc_class
@@ -351,6 +352,10 @@ jobs:
           "$OUT/test_kqueue" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_kqueue" | tee kqueue.txt
           grep -q "exit 0" kqueue.txt
           echo "KQUEUE OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_rpath" tests/android/test_rpath.c -ldl
+          "$OUT/test_rpath" "$OUT/libocerz.so" "$PWD/tests/android/data/rpattest/main_rpath" | tee rpath.txt
+          grep -q "exit 112" rpath.txt
+          echo "RPATH OK"
           for t in sigsusp:7 sigwait:31 pthkill:9 pthkill3:9; do
             n=${t%%:*}; want=${t##*:}
             clang -target aarch64-linux-gnu -O2 -o "$OUT/test_$n" "tests/android/test_$n.c" -ldl

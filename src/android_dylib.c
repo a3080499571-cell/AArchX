@@ -202,6 +202,72 @@ static int add_exports(const char *path, uint64_t load_base)
 
 static int file_exists(const char *p) { return access(p, R_OK) == 0; }
 
+/* LC_RPATH directories collected from the main image and every dylib loaded so
+ * far.  A bundled game puts its frameworks under "Frameworks/Foo.framework" and
+ * links them as "@rpath/Frameworks/Foo.framework/Foo"; dyld walks each image's
+ * LC_RPATH list in order.  @loader_path and @executable_path in an rpath are the
+ * directory of the image that declares it (the main image's for the loader). */
+#define ANDROID_RPATH_MAX 16
+static char g_rpaths[ANDROID_RPATH_MAX][1024];
+static int g_rpaths_n;
+
+static void rpath_add(const char *dir)
+{
+    if (!dir || !*dir || g_rpaths_n >= ANDROID_RPATH_MAX)
+        return;
+    for (int i = 0; i < g_rpaths_n; i++)
+        if (strcmp(g_rpaths[i], dir) == 0)
+            return;
+    snprintf(g_rpaths[g_rpaths_n], sizeof g_rpaths[0], "%s", dir);
+    g_rpaths_n++;
+}
+
+/* Read the LC_RPATH commands of the image at `path`; `image_dir` is the
+ * directory the image lives in, substituted for @loader_path/@executable_path. */
+static void scan_rpaths(const char *path, const char *image_dir)
+{
+    if (!path || g_rpaths_n >= ANDROID_RPATH_MAX)
+        return;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return;
+    struct mach_header_64 mh;
+    if (read(fd, &mh, sizeof mh) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu) {
+        close(fd);
+        return;
+    }
+    uint8_t *cmds = (uint8_t *)malloc(mh.sizeofcmds);
+    if (!cmds) { close(fd); return; }
+    if (pread(fd, cmds, mh.sizeofcmds, (off_t)sizeof mh) != (ssize_t)mh.sizeofcmds) {
+        free(cmds); close(fd); return;
+    }
+    close(fd);
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < mh.ncmds; i++) {
+        if (at + 8 > mh.sizeofcmds) break;
+        uint32_t cmd = read_u32(cmds + at), cs = read_u32(cmds + at + 4);
+        if (cs < 12 || at + cs > mh.sizeofcmds) break;
+        if (cmd == 0x8000001cu /* LC_RPATH */) {
+            uint32_t off = read_u32(cmds + at + 8);
+            if (off < cs) {
+                const char *rp = (const char *)(cmds + at + off);
+                char buf[1024];
+                if (!strncmp(rp, "@loader_path", 12) || !strncmp(rp, "@executable_path", 16)) {
+                    const char *rest = strchr(rp, '/');
+                    snprintf(buf, sizeof buf, "%s%s", image_dir, rest ? rest : "");
+                } else if (rp[0] == '/') {
+                    snprintf(buf, sizeof buf, "%s", rp);
+                } else {
+                    snprintf(buf, sizeof buf, "%s/%s", image_dir, rp);
+                }
+                rpath_add(buf);
+            }
+        }
+        at += cs;
+    }
+    free(cmds);
+}
+
 /* Resolve an install name (e.g. "@rpath/libfoo.dylib", "@loader_path/x.dylib",
    "/usr/lib/libexe.dylib") to a path on disk, relative to the main image's
    directory `dir`.  Returns 0 when the library is not bundled. */
@@ -215,10 +281,29 @@ static int resolve_dylib(const char *dir, const char *install, char *out, size_t
     snprintf(out, cap, "%s/%s", dir, base);
     if (file_exists(out))
         return 1;
-    /* 2) a path with @loader_path/@executable_path/@rpath: same as (1), the directory */
-    if (!strncmp(install, "@loader_path/", 13) || !strncmp(install, "@executable_path/", 17) ||
-        !strncmp(install, "@rpath/", 7)) {
-        return 0;   /* already tried next to the image */
+    /* 1b) a relative install name with subdirectories: dir/install */
+    if (install[0] != '/' && install[0] != '@') {
+        snprintf(out, cap, "%s/%s", dir, install);
+        if (file_exists(out))
+            return 1;
+    }
+    /* 2) @rpath: try each LC_RPATH directory in order (dyld's rule) */
+    if (!strncmp(install, "@rpath/", 7)) {
+        const char *rest = install + 7;
+        for (int i = 0; i < g_rpaths_n; i++) {
+            snprintf(out, cap, "%s/%s", g_rpaths[i], rest);
+            if (file_exists(out))
+                return 1;
+        }
+    }
+    /* 2b) @loader_path/@executable_path: relative to the main image's dir */
+    if (!strncmp(install, "@loader_path/", 13) || !strncmp(install, "@executable_path/", 17)) {
+        const char *rest = strchr(install, '/');
+        if (rest) {
+            snprintf(out, cap, "%s%s", dir, rest);
+            if (file_exists(out))
+                return 1;
+        }
     }
     /* 3) the install name itself (an absolute path) */
     if (install[0] == '/' && file_exists(install)) {
@@ -254,6 +339,7 @@ int ocerz_android_load_dylibs(const char *main_path)
         free(cmds); close(fd); return 0;
     }
     close(fd);
+    scan_rpaths(main_path, dir);
 
     int loaded = 0;
     uint32_t at = 0;
@@ -290,6 +376,13 @@ int ocerz_android_load_dylibs(const char *main_path)
         d->lo = img.vmaddr_lo;
         d->hi = img.vmaddr_hi;
         add_exports(path, img.load_base);
+        {
+            char ddir[1024];
+            snprintf(ddir, sizeof ddir, "%s", path);
+            char *ds = strrchr(ddir, '/');
+            if (ds) *ds = '\0'; else snprintf(ddir, sizeof ddir, ".");
+            scan_rpaths(path, ddir);
+        }
         /* the dylib's own Objective-C content: its __objc_selrefs words are
            guest pointers and have to become the host's interned selectors, its
            classes get registered like the main image's, and the imports it
