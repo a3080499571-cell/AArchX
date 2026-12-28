@@ -670,17 +670,25 @@ jobs:
           clang $FLAGS -c src/decode.c -o "$OUT/decode.o"
           clang $FLAGS -O2 -Iinclude tests/bintests/bt_diff.c "$OUT/decode.o" -o "$OUT/bt_diff"
           BASE="https://media.githubusercontent.com/media/aftermathlabs/bintests/master"
-          for rel in 64bit/md5.exe 64bit/sha1.exe 64bit/rc4.exe 64bit/aes_encrypt.exe \
-                     64bit/nested_collided.exe 64bit/f32_eq.exe 64bit/i64_to_f64.exe \
-                     benchmark/coremark64.exe 64bit/aesgcmtest.exe 64bit/asn1_decode_test.exe; do
-            name=$(echo "$rel" | tr '/' '_')
-            curl -fsSL --retry 5 --max-time 180 -o "$OUT/pe/$name" "$BASE/$rel"
-            python3 tests/bintests/bt_insnlist.py "$OUT/pe/$name" "$OUT/$name.txt" >/dev/null
-            r=$("$OUT/bt_diff" "$OUT/$name.txt" | tail -1)
-            echo "$rel: $r"
-            echo "$r" | grep -q "FAIL 0 "
-          done
-          echo "BINTESTS OK"
+          # All 59 LFS PE files of the 64-bit families (64bit/ 51, benchmark/ 4,
+          # misc/ 4): the manifests ships in the repo. Each PE is downloaded on
+          # the runner, its objdump instruction boundaries extracted by
+          # bt_insnlist.py, and decoded by bt_diff. Runs 8 files at a time.
+          cat > "$OUT/one.sh" <<'EOS'
+          #!/usr/bin/env bash
+          set -e
+          rel="$1"; OUT="$2"; BASE="$3"
+          name=$(echo "$rel" | tr '/' '_')
+          curl -fsSL --retry 5 --max-time 600 -o "$OUT/pe/$name" "$BASE/$rel"
+          python3 tests/bintests/bt_insnlist.py "$OUT/pe/$name" "$OUT/$name.txt" >/dev/null
+          r=$("$OUT/bt_diff" "$OUT/$name.txt" | tail -1)
+          echo "$rel: $r"
+          echo "$r" | grep -q "FAIL 0 "
+          EOS
+          chmod +x "$OUT/one.sh"
+          xargs -P 8 -I{} bash -c '"$0" "$1" "$2" "$3"' "$OUT/one.sh" {} "$OUT" "$BASE" < tests/bintests/lfs64.txt | tee "$OUT/bintests_out.txt"
+          ! grep -qv "FAIL 0 " "$OUT/bintests_out.txt"
+          echo "BINTESTS OK ($(wc -l < "$OUT/bintests_out.txt") files)"
 
   focaccia-check:
     runs-on: ubuntu-24.04-arm
