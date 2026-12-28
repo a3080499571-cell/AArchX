@@ -25,6 +25,22 @@
 
 static OcerzVM g_vm;
 static int g_fail, g_total, g_unsup, g_err, g_trap, g_exc_total, g_exc_ok;
+/* failure counts per opcode hex, to summarise a shard without keeping every FAIL line */
+#define FOPS_MAX 256
+static char g_fop_key[FOPS_MAX][40];
+static int g_fop_cnt[FOPS_MAX];
+static int g_fop_n;
+static void fop_note(const char *ophex)
+{
+    for (int i = 0; i < g_fop_n; i++)
+        if (strcmp(g_fop_key[i], ophex) == 0) { g_fop_cnt[i]++; return; }
+    if (g_fop_n < FOPS_MAX) {
+        strncpy(g_fop_key[g_fop_n], ophex, sizeof g_fop_key[0] - 1);
+        g_fop_key[g_fop_n][sizeof g_fop_key[0] - 1] = 0;
+        g_fop_cnt[g_fop_n] = 1;
+        g_fop_n++;
+    }
+}
 static long long cur_tcid;
 static char cur_ophex[64];
 static sigjmp_buf g_jb;
@@ -155,8 +171,10 @@ int main(int argc, char **argv)
             unsigned long long got = *(uint64_t *)ocerz_g2h(MEM0_ADDR);
             if (got != e) { bad = 1; size_t l = strlen(why); snprintf(why + l, sizeof why - l, " mem exp=%llx got=%llx;", e, got); }
         }
-        if (bad) { g_fail++; printf("FAIL tcid=%lld op=%s %s\n", tcid, ophex, why); }
+        if (bad) { g_fail++; fop_note(ophex); printf("FAIL tcid=%lld op=%s %s\n", tcid, ophex, why); }
     }
+    for (int i = 0; i < g_fop_n; i++)
+        printf("FAILOP %s %d\n", g_fop_key[i], g_fop_cnt[i]);
     printf("TOTAL %d FAIL %d UNSUP %d ERR %d TRAP %d EXC_WANT %d EXC_GOT %d\n",
            g_total, g_fail, g_unsup, g_err, g_trap, g_exc_total, g_exc_ok);
     return 0;
