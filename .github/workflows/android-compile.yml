@@ -674,6 +674,34 @@ jobs:
           done
           echo "BINTESTS OK"
 
+  focaccia-check:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang, python3, miasm, focaccia
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update || true
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends clang python3-pip || true
+          python3 -m pip install --quiet --break-system-packages miasm || pip3 install --quiet miasm || true
+          curl -fsSL --retry 3 --max-time 180 -o /tmp/focaccia.tar.gz \
+            https://codeload.github.com/TUM-DSE/focaccia/tar.gz/refs/heads/main
+          tar xzf /tmp/focaccia.tar.gz -C /tmp
+
+      - name: Build the translator objects and run the Focaccia symbolic check
+        run: |
+          set -e
+          OUT="$PWD/focaccia-build"; mkdir -p "$OUT/obj"
+          FLAGS="-target aarch64-linux-gnu -march=armv8.1-a -fPIC -O2 -Iinclude"
+          SRCS=$(sed -n 's/^SRCS="\([^"]*\)"$/\1/p' scripts/build-android.sh | head -1)
+          for f in $SRCS; do clang $FLAGS -c "src/$f.c" -o "$OUT/obj/$f.o"; done
+          python3 tools/macho2elf.py src/leaf.s "$OUT/leaf.s"
+          clang $FLAGS -c "$OUT/leaf.s" -o "$OUT/obj/leaf.o"
+          python3 tools/macho2elf.py src/abicall.s "$OUT/abicall.s"
+          clang $FLAGS -c "$OUT/abicall.s" -o "$OUT/obj/abicall.o"
+          CLANG=clang bash tests/focaccia/run_focaccia.sh "$OUT/obj" /tmp/focaccia-main
+
   coremark-bench:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
