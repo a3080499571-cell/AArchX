@@ -27,6 +27,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
+#include <termios.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/select.h>
@@ -359,6 +360,21 @@ static int darwin_to_linux_open_flags(int d)
     if (d & DARWIN_O_DIRECTORY) l |= O_DIRECTORY;
     if (d & DARWIN_O_CLOEXEC) l |= O_CLOEXEC;
     return l;
+}
+
+/* The reverse, for fcntl(F_GETFL): the guest expects Darwin's flag values
+ * (O_NONBLOCK 0x4, O_APPEND 0x8, ...), not Linux's (0x800, 0x400, ...). */
+static int linux_to_darwin_open_flags(int l)
+{
+    int d = DARWIN_O_RDONLY;
+    int acc = l & O_ACCMODE;
+    if (acc == O_WRONLY) d = DARWIN_O_WRONLY;
+    else if (acc == O_RDWR) d = DARWIN_O_RDWR;
+    if (l & O_NONBLOCK) d |= DARWIN_O_NONBLOCK;
+    if (l & O_APPEND) d |= DARWIN_O_APPEND;
+    if (l & O_NOFOLLOW) d |= DARWIN_O_NOFOLLOW;
+    if (l & O_DIRECTORY) d |= DARWIN_O_DIRECTORY;
+    return d;
 }
 
 /* Write a Linux struct stat into the guest's 144-byte Darwin one. */
@@ -1124,10 +1140,17 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
                 r = syscall(SYS_fcntl, fd, F_GETFD, 0);
             else if (cmd == 2)
                 r = syscall(SYS_fcntl, fd, F_SETFD, (int)a[2]);
-            else if (cmd == 3)
+            else if (cmd == 3) {   /* F_GETFL: answer in Darwin's flag values */
                 r = syscall(SYS_fcntl, fd, F_GETFL, 0);
-            else if (cmd == 4)
-                r = syscall(SYS_fcntl, fd, F_SETFL, (int)a[2]);
+                if (r >= 0)
+                    r = (long)linux_to_darwin_open_flags((int)r);
+            } else if (cmd == 4) { /* F_SETFL: the guest's flags are Darwin's */
+                int df = (int)a[2];
+                int lf = 0;
+                if (df & DARWIN_O_NONBLOCK) lf |= O_NONBLOCK;
+                if (df & DARWIN_O_APPEND) lf |= O_APPEND;
+                r = syscall(SYS_fcntl, fd, F_SETFL, lf);
+            }
             else if (cmd == 5)
                 r = syscall(SYS_fcntl, fd, F_GETOWN, 0);
             else if (cmd == 6)
@@ -1420,8 +1443,26 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             ret_ok(cpu, 0);
             break;
         }
-        case 54: {             /* ioctl(fd, req, arg) -- pass through the common tty ones */
-            long r = syscall(SYS_ioctl, (int)(int64_t)a[0], (unsigned long)a[1], a[2]);
+        case 54: {             /* ioctl(fd, req, arg) -- Darwin's request numbers differ */
+            unsigned long req = (unsigned long)a[1];
+            unsigned long host = req;
+            /* Darwin x86_64: FIONBIO 0x8004667e, FIONREAD 0x4004667f,
+               TIOCGWINSZ 0x40087468, FIOCLEX 0x20006601, FIONCLEX 0x20006602;
+               Linux has different encodings for the same five. */
+            switch ((uint32_t)req) {
+            case 0x8004667eu: host = FIONBIO; break;
+            case 0x4004667fu: host = FIONREAD; break;
+            case 0x40087468u: host = TIOCGWINSZ; break;
+            case 0x20006601u: host = FIOCLEX; break;
+            case 0x20006602u: host = FIONCLEX; break;
+            default: break;
+            }
+            /* a mapped request's third argument is a pointer inside the guest's
+               arena: the host ioctl needs the host address */
+            uint64_t arg = a[2];
+            if (host != req && arg && ocerz_addr_readable(arg))
+                arg = (uint64_t)(uintptr_t)guest_ptr(arg);
+            long r = syscall(SYS_ioctl, (int)(int64_t)a[0], host, arg);
             if (r < 0) { ret_err(cpu, errno); break; }
             ret_ok(cpu, (uint64_t)r);
             break;
