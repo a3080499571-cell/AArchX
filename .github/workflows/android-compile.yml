@@ -343,6 +343,10 @@ jobs:
           "$OUT/test_syscalls8" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_syscalls8" | tee syscalls8.txt
           grep -q "exit 0" syscalls8.txt
           echo "SYSCALLS8 OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_machtrap" tests/android/test_machtrap.c -ldl
+          "$OUT/test_machtrap" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_machtrap" | tee machtrap.txt
+          grep -q "exit 0" machtrap.txt
+          echo "MACHTRAP OK"
           for t in sigsusp:7 sigwait:31 pthkill:9 pthkill3:9; do
             n=${t%%:*}; want=${t##*:}
             clang -target aarch64-linux-gnu -O2 -o "$OUT/test_$n" "tests/android/test_$n.c" -ldl

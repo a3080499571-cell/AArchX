@@ -1595,9 +1595,72 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
         return OCERZ_STEP_OK;
     }
 
-    if (class == 1) {          /* Mach traps: not on Android */
-        cpu->gpr[OCERZ_RAX] = (uint64_t)(int64_t)-1;
+    if (class == 1) {          /* Mach traps: the few a program hits before its first ObjC send */
+        /* There is no Mach IPC on Android: ports are numbers that nobody can
+         * send to.  The calls a start-up path makes anyway (thread_self,
+         * task_self, host_self, reply port, the port bookkeeping of a
+         * deallocate or mod_refs, mach_msg's send and receive) answer the
+         * way Machlator's own shims do (runtime/frameworks/darwin_compat_shims.cpp):
+         * success with a name, MACH_SEND_INVALID_DEST for a send, and
+         * MACH_RCV_TIMED_OUT for a receive with a timeout.  The return value is
+         * a kern_return_t in rax with only AF set, not errno in a flag. */
+        uint64_t kr = 0;   /* KERN_SUCCESS */
+        uint64_t ret = 0;
+        int has_ret = 0;
+        switch (num) {
+        case 26:   /* mach_reply_port */
+        case 50:   /* thread_get_special_reply_port */
+        case 27:   /* thread_self_trap */
+            ret = (uint64_t)(uint32_t)(int)syscall(SYS_gettid); has_ret = 1; break;
+        case 28:   /* task_self_trap */
+        case 29:   /* host_self_trap */
+            ret = 0x0b03; has_ret = 1; break;
+        case 16: { /* mach_port_allocate(task, right, name*) */
+            if (a[2]) ocerz_st(a[2], 4, 0x1103 + (uint64_t)(uint32_t)(int)syscall(SYS_gettid));
+            kr = 0; break;
+        }
+        case 18:   /* mach_port_deallocate */
+        case 19:   /* mach_port_mod_refs */
+        case 33:   /* semaphore_signal_trap */
+        case 34:   /* semaphore_signal_all_trap */
+        case 36:   /* semaphore_wait_trap */
+        case 37:   /* semaphore_wait_signal_trap */
+        case 38:   /* semaphore_timedwait_trap */
+        case 59:   /* swtch_pri */
+        case 60:   /* swtch */
+        case 61:   /* thread_switch */
+        case 76:   /* mach_port_type_trap */
+        case 77:   /* mach_port_request_notification_trap */
+        case 90:   /* mach_wait_until_trap */
+            kr = 0; break;
+        case 89: { /* mach_timebase_info_trap: numer/denom = 1, i.e. nanoseconds */
+            if (a[0]) {
+                ocerz_st(a[0], 4, 1);
+                ocerz_st(a[0] + 4, 4, 1);
+            }
+            kr = 0; break;
+        }
+        case 31:   /* mach_msg_trap */
+        case 47:   /* mach_msg2_trap */
+            kr = (a[1] & 0x2) && (a[1] & 0x1) ? 0x10000003u  /* MACH_SEND_INVALID_DEST */
+               : (a[1] & 0x2) ? 0x10004003u                    /* MACH_RCV_TIMED_OUT */
+               : 0;                                            /* a send: dropped */
+            break;
+        case 46: { /* pid_for_task(task, pid*) */
+            if (a[1]) ocerz_st(a[1], 4, (uint64_t)(uint32_t)getpid());
+            kr = 0; break;
+        }
+        case 43:   /* mach_generate_activity_id(task, count, id*) */
+            if (a[2]) ocerz_st(a[2], 4, 1);
+            kr = 0; break;
+        case 44:   /* task_name_for_pid */
+        case 45:   /* task_for_pid */
+            kr = 5; break;   /* KERN_FAILURE */
+        default:
+            kr = 5; break;   /* KERN_FAILURE */
+        }
         sysret_flags(cpu, OCERZ_AF);
+        cpu->gpr[OCERZ_RAX] = has_ret ? ret : kr;
         return OCERZ_STEP_OK;
     }
 
