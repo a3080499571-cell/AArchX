@@ -179,8 +179,8 @@ int ocerz_android_objc_msgsend_kind(OcerzCPU *cpu, int kind)
     if (!host_ready())
         return OCERZ_EUNSUP;
 
-    int is_super = kind == 2 || kind == 3;
-    int is_stret = kind == 4;
+    int is_super = kind == 2 || kind == 3 || kind == 6 || kind == 7;
+    int is_stret = kind == 4 || kind == 6 || kind == 7;
     int is_fpret = kind == 5;
     uint64_t recv = is_stret ? cpu->gpr[OCERZ_RSI] : cpu->gpr[OCERZ_RDI];
     uint64_t sel = is_stret ? cpu->gpr[OCERZ_RDX] : cpu->gpr[OCERZ_RSI];
@@ -191,7 +191,10 @@ int ocerz_android_objc_msgsend_kind(OcerzCPU *cpu, int kind)
     OcerzAbiSig sig;
     int have = 0;
     if (is_super) {
-        uint64_t sup = cpu->gpr[OCERZ_RDI];
+        /* x86_64 objc_msgSendSuper_stret / Super2_stret put the hidden result
+           pointer in rdi first, so the struct objc_super* is in rsi and the
+           selector in rdx (the plain super sends have super in rdi, sel in rsi) */
+        uint64_t sup = is_stret ? cpu->gpr[OCERZ_RSI] : cpu->gpr[OCERZ_RDI];
         if (!sup || !ocerz_addr_readable(sup + 16))
             return OCERZ_EUNSUP;
         uint64_t receiver = ocerz_ld(sup, 8);
@@ -199,7 +202,7 @@ int ocerz_android_objc_msgsend_kind(OcerzCPU *cpu, int kind)
         if (!receiver || !start_cls)
             return OCERZ_STEP_OK;
         void *cls = (void *)(uintptr_t)start_cls;
-        if (kind == 3) {
+        if (kind == 3 || kind == 7) {
             if (!g_host.class_getSuperclass)
                 return OCERZ_EUNSUP;
             cls = g_host.class_getSuperclass(cls);
@@ -245,8 +248,8 @@ int ocerz_android_objc_msgsend_kind(OcerzCPU *cpu, int kind)
         if (ocerz_abi_parse(gen, &sig) == 0)
             have = 1;
     }
-    void *fn = find_host(kind == 2 ? "_objc_msgSendSuper" :
-                         kind == 3 ? "_objc_msgSendSuper2" : "_objc_msgSend");
+    void *fn = find_host(kind == 2 || kind == 6 ? "_objc_msgSendSuper" :
+                         kind == 3 || kind == 7 ? "_objc_msgSendSuper2" : "_objc_msgSend");
     if (!fn)
         return OCERZ_EUNSUP;
 
@@ -286,6 +289,13 @@ int ocerz_android_objc_register(void)
     ocerz_android_bridge_register_objc("_objc_msgSendSuper", 2);
     ocerz_android_bridge_register_objc("_objc_msgSendSuper2", 3);
     ocerz_android_bridge_register_objc("_objc_msgSend_stret", 4);
+    /* the super forms of a large-structure return: x86_64 has a _stret entry
+       for each of msgSendSuper and msgSendSuper2, and a program that calls a
+       superclass method returning a big struct imports them (CGRect, NSRange,
+       a struct from a superclass method).  Same registers as the stret send:
+       rdi = hidden result pointer, rsi = struct objc_super*, rdx = sel. */
+    ocerz_android_bridge_register_objc("_objc_msgSendSuper_stret", 6);
+    ocerz_android_bridge_register_objc("_objc_msgSendSuper2_stret", 7);
     /* _objc_msgSend_fpret: an Objective-C method returning long double.  On
        x86_64 the result comes back on the x87 stack, and the ABI engine's D
        class writes it there (ocerz_abi_write_result).  The send's arguments

@@ -143,6 +143,7 @@ jobs:
             tests/android/data/x86_va1
             tests/android/data/x86_objc_class
             tests/android/data/x86_objc_fpret
+            tests/android/data/x86_objc_superstret
             tests/android/data/x86_objc_load
             tests/android/data/x86_commpage
             tests/android/data/x86_ld
@@ -298,6 +299,10 @@ jobs:
           "$OUT/test_objc_fpret" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_objc_fpret" | tee objc_fpret.txt
           grep -q "exit 3" objc_fpret.txt
           echo "OBJC FPRET OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_objc_superstret" tests/android/test_objc_superstret.c -ldl
+          "$OUT/test_objc_superstret" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_objc_superstret" | tee objc_superstret.txt
+          grep -q "exit code 35" objc_superstret.txt
+          echo "OBJC SUPERSTRET OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_initfunc" tests/android/test_initfunc.c -ldl
           "$OUT/test_initfunc" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_init" | tee initfunc.txt
           grep -q "exit 42" initfunc.txt
