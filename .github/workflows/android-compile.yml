@@ -663,3 +663,22 @@ jobs:
           if [ "$IT" -ge 300000 ]; then grep -q "Correct operation validated" bench6.txt; fi
           test -x "$OUT/libocerz.so"
           echo "COREMARK BENCH OK"
+          echo "=== PSC 32 vs 64 A/B (5 interleaved pairs) ==="
+          ROOT="$PWD"
+          cp "$OUT/libocerz.so" "$OUT/libocerz_psc64.so"
+          rm -rf "$RUNNER_TEMP/t32" && cp -a "$ROOT" "$RUNNER_TEMP/t32"
+          cd "$RUNNER_TEMP/t32"
+          sed -i 's/#define PSC_N 64/#define PSC_N 32/; s/a64_ubfx(b, 1, rd, rs, 2, 6);/a64_ubfx(b, 1, rd, rs, 2, 5);/; s/a64_ubfx(b, 1, rd, rd, 2, 6);/a64_ubfx(b, 1, rd, rd, 2, 5);/' src/jit.c
+          sed -i 's/#define OCERZ_PSC_COLS 64/#define OCERZ_PSC_COLS 32/' include/ocerz/vm.h
+          mkdir -p "$OUT/obj32"
+          for f in $SRCS; do clang $FLAGS -c "src/$f.c" -o "$OUT/obj32/$f.o"; done
+          python3 tools/macho2elf.py src/leaf.s "$OUT/leaf32.s"
+          clang $FLAGS -c "$OUT/leaf32.s" -o "$OUT/obj32/leaf.o"
+          python3 tools/macho2elf.py src/abicall.s "$OUT/abicall32.s"
+          clang $FLAGS -c "$OUT/abicall32.s" -o "$OUT/obj32/abicall.o"
+          clang -target aarch64-linux-gnu -march=armv8.1-a -shared -fPIC -o "$OUT/libocerz_psc32.so" "$OUT/obj32"/*.o -lm
+          for i in 1 2 3 4 5; do
+            "$ROOT/bench-out/macho/test_coremark" "$OUT/libocerz_psc32.so" "$ROOT/bench-out/macho/x86_coremark" 2>/dev/null | grep "Iterations/Sec" | sed "s/^/psc32 /"
+            "$ROOT/bench-out/macho/test_coremark" "$OUT/libocerz_psc64.so" "$ROOT/bench-out/macho/x86_coremark" 2>/dev/null | grep "Iterations/Sec" | sed "s/^/psc64 /"
+          done
+          echo "PSC AB DONE"

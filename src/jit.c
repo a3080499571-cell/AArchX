@@ -1361,7 +1361,7 @@ static void emit_const_lit(A64Buf *b, int rd, uint64_t v)
     a64_emit32(b, 0x58000000u | (uint32_t)(rd & 31));
 }
 typedef struct { _Alignas(16) uint64_t rip; void *body; } JitPscEnt;
-#define PSC_N 32
+#define PSC_N 64
 /* An entry's rip word carries its column's retire generation above the address
    (rip ^ gen), so retiring a block bumps its column's vm->psc_gen instead of
    searching every table: a canonical target only matches an entry filled in
@@ -20418,11 +20418,11 @@ static int psc_mix_on(void);
 static void emit_psc_col(A64Buf *b, int rd, int rs, int call)
 {
     if (!call || !psc_mix_on()) {
-        a64_ubfx(b, 1, rd, rs, 2, 5);
+        a64_ubfx(b, 1, rd, rs, 2, 6);
         return;
     }
     a64_emit32(b, 0xca400000u | ((uint32_t)(rs & 31) << 16) | (5u << 10) | ((uint32_t)(rs & 31) << 5) | (uint32_t)(rd & 31));
-    a64_ubfx(b, 1, rd, rd, 2, 5);
+    a64_ubfx(b, 1, rd, rd, 2, 6);
 }
 
 static uint32_t **g_ind_call_cont;
