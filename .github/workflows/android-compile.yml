@@ -685,6 +685,7 @@ jobs:
           r=$(echo "$out" | tail -1)
           echo "$rel: $r"
           echo "$out" | grep "^FAILOP" || true
+          rm -f "$OUT/$name.txt" "$OUT/pe/$name"
           echo "$r" | grep -q "FAIL 0 "
           EOS
           chmod +x "$OUT/one.sh"

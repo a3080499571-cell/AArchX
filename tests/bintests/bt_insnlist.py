@@ -5,6 +5,10 @@ Output: one line per instruction, "<addr> <hexbytes> <mnemonic>".
 Standalone prefix lines (lock / rep / rex ...) are merged with the instruction
 they prefix.  Lines objdump could not decode ("<unknown>") are dropped: they are
 data bytes a linear sweep walked into, not instructions of the program.
+
+Streams: objdump is read line by line and the output written as it goes, so a
+PE with tens of millions of instructions does not need a multi-GB buffer (the
+OrcV2/LLJIT tests are 12-17M instructions each).
 """
 import sys, subprocess, re, os
 
@@ -14,6 +18,8 @@ PREFIX_MNEM = {
     'rex.xb', 'rex.b', 'xacquire', 'xrelease', 'cs', 'ds', 'es', 'fs', 'gs', 'ss',
 }
 
+LINE = re.compile(r'\s*([0-9a-f]+):\s+((?:[0-9a-f]{2}\s)+)\s*(.*)$')
+
 def main():
     if len(sys.argv) < 3:
         sys.exit('usage: bt_insnlist.py <pe.exe> <out.txt>')
@@ -22,39 +28,40 @@ def main():
     cand += ['/opt/tools/llvm-18/bin/llvm-objdump', 'llvm-objdump', 'llvm-objdump-18',
              '/usr/lib/llvm-18/bin/llvm-objdump', '/usr/bin/llvm-objdump']
     objdump = next((c for c in cand if c and os.path.exists(c)), None) or next((c for c in cand if c), 'llvm-objdump')
-    r = subprocess.run([objdump, '-d', exe], capture_output=True, text=True)
-    if r.returncode != 0:
-        sys.exit('llvm-objdump failed: ' + r.stderr[:200])
-    rows = []
+    proc = subprocess.Popen([objdump, '-d', exe], stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, bufsize=1 << 20)
+    n = 0
     pend = None
-    for line in r.stdout.splitlines():
-        m = re.match(r'\s*([0-9a-f]+):\s+((?:[0-9a-f]{2}\s)+)\s*(.*)$', line)
-        if not m:
-            continue
-        addr = int(m.group(1), 16)
-        bs = m.group(2).replace(' ', '')
-        mnem = (m.group(3) or '').strip()
-        word = mnem.split()[0].lower() if mnem else ''
-        if '<unknown>' in mnem:
-            pend = None
-            continue
-        if word in PREFIX_MNEM and len(bs) <= 2:
-            if pend is None:
-                pend = [addr, bs]
-            else:
-                pend[1] += bs
-            continue
-        if pend is not None:
-            rows.append((pend[0], pend[1] + bs, mnem))
-            pend = None
-        else:
-            rows.append((addr, bs, mnem))
-    if pend is not None:
-        rows.append((pend[0], pend[1], ''))
     with open(out, 'w') as f:
-        for addr, bs, mnem in rows:
-            f.write('%x %s %s\n' % (addr, bs, mnem.split()[0] if mnem else ''))
-    print('rows %d -> %s' % (len(rows), out))
+        for line in proc.stdout:
+            m = LINE.match(line)
+            if not m:
+                continue
+            addr = int(m.group(1), 16)
+            bs = m.group(2).replace(' ', '')
+            mnem = (m.group(3) or '').strip()
+            word = mnem.split()[0].lower() if mnem else ''
+            if '<unknown>' in mnem:
+                pend = None
+                continue
+            if word in PREFIX_MNEM and len(bs) <= 2:
+                if pend is None:
+                    pend = [addr, bs]
+                else:
+                    pend[1] += bs
+                continue
+            if pend is not None:
+                f.write('%x %s %s\n' % (pend[0], pend[1] + bs, mnem.split()[0] if mnem else ''))
+                pend = None
+            else:
+                f.write('%x %s %s\n' % (addr, bs, mnem.split()[0] if mnem else ''))
+            n += 1
+        if pend is not None:
+            f.write('%x %s \n' % (pend[0], pend[1]))
+    rc = proc.wait()
+    if rc != 0:
+        sys.exit('llvm-objdump failed rc=%d' % rc)
+    print('rows %d -> %s' % (n, out))
 
 if __name__ == '__main__':
     main()
