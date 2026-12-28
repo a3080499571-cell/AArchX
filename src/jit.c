@@ -30645,14 +30645,14 @@ static int psc_mix_on(void)
     return on;
 }
 /* The columns a block's entries can be in: a jmp site's and a call site's. */
-static uint32_t psc_cols(uint64_t key)
+static uint64_t psc_cols(uint64_t key)
 {
-    uint32_t c = 1u << ((key >> 2) & (PSC_N - 1));
+    uint64_t c = 1ull << ((key >> 2) & (PSC_N - 1));
     if (psc_mix_on())
-        c |= 1u << (((key ^ (key >> 5)) >> 2) & (PSC_N - 1));
+        c |= 1ull << (((key ^ (key >> 5)) >> 2) & (PSC_N - 1));
     return c;
 }
-static void psc_retire_cols(struct OcerzVM *vm, uint32_t cols)
+static void psc_retire_cols(struct OcerzVM *vm, uint64_t cols)
 {
     for (unsigned k = 0; k < PSC_N; k++) {
         if (!(cols >> k & 1))
@@ -30757,7 +30757,7 @@ static void retire_hit_blocks_locked(struct OcerzVM *vm, OcerzJit *jit, JitBlock
             __atomic_store_n(&g_ras_slots[i], NULL, __ATOMIC_RELEASE);
     }
     ++g_retire_sweep;
-    uint32_t cols = 0;
+    uint64_t cols = 0;
     for (size_t m = 0; m < n_hits; m++)
         if (hits[m]->code)
             cols |= psc_cols(hits[m]->key);
