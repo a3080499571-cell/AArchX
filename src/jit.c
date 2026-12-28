@@ -32847,6 +32847,56 @@ static int tier_edge_calls(const JitBlock *b, int e)
     return b->edges[e].target_rip != blk_insn_rip(b, last) + blk_insn_len(b, last);
 }
 
+/* Superblock nesting (OCERZ_TIER_NEST=1): order a promoted group's blocks depth-first from each unvisited block,
+ * following the edges in edge order (fall-through first), so blocks that run one after another are laid next to
+ * each other in the tier-2 window instead of in address order.  Experimental, off by default. */
+static int tier_nest_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("OCERZ_TIER_NEST"); on = e ? atoi(e) >= 1 : 0; }
+    return on;
+}
+static void tier_nest_order(JitBlock **grp, int n, uint64_t *rips, int8_t *tops, uint8_t *has, uint16_t ents[][16])
+{
+    if (n < 2)
+        return;
+    uint8_t seen[TIER_GROUP];
+    memset(seen, 0, sizeof seen);
+    uint64_t orips[TIER_GROUP];
+    int8_t otops[TIER_GROUP];
+    uint8_t ohas[TIER_GROUP];
+    static uint16_t oents[TIER_GROUP][16];
+    int m = 0;
+    for (int s = 0; s < n; s++) {
+        if (seen[s])
+            continue;
+        int st[TIER_GROUP], sp = 0;
+        st[sp++] = s;
+        while (sp > 0) {
+            int i = st[--sp];
+            if (seen[i])
+                continue;
+            seen[i] = 1;
+            orips[m] = rips[i]; otops[m] = tops[i]; ohas[m] = has[i];
+            memcpy(oents[m], ents[i], sizeof oents[m]);
+            m++;
+            for (int e = grp[i]->n_edges - 1; e >= 0; e--) {
+                uint64_t tr = grp[i]->edges[e].target_rip;
+                for (int j = 0; j < n; j++)
+                    if (!seen[j] && rips[j] == tr) {
+                        if (sp < TIER_GROUP)
+                            st[sp++] = j;
+                        break;
+                    }
+            }
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        rips[i] = orips[i]; tops[i] = otops[i]; has[i] = ohas[i];
+        memcpy(ents[i], oents[i], sizeof ents[i]);
+    }
+}
+
 static int tier_promote(struct OcerzVM *vm, OcerzJit *jit, JitBlock *x)
 {
     JitBlock *grp[TIER_GROUP];
@@ -32900,6 +32950,8 @@ static int tier_promote(struct OcerzVM *vm, OcerzJit *jit, JitBlock *x)
         has[i] = grp[i]->has_ent;
         memcpy(ents[i], grp[i]->ent, sizeof ents[i]);
     }
+    if (tier_nest_on())
+        tier_nest_order(grp, n, rips, tops, has, ents);
     for (int i = 0; i < n; i++)
         flip_retire_locked(vm, jit, grp[i]);
     int pm = g_plain_mem, made = 0;
