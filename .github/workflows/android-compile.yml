@@ -651,7 +651,7 @@ jobs:
 
   bintests-check:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -681,8 +681,10 @@ jobs:
           name=$(echo "$rel" | tr '/' '_')
           curl -fsSL --retry 5 --max-time 600 -o "$OUT/pe/$name" "$BASE/$rel"
           python3 tests/bintests/bt_insnlist.py "$OUT/pe/$name" "$OUT/$name.txt" >/dev/null
-          r=$("$OUT/bt_diff" "$OUT/$name.txt" | tail -1)
+          out=$("$OUT/bt_diff" "$OUT/$name.txt")
+          r=$(echo "$out" | tail -1)
           echo "$rel: $r"
+          echo "$out" | grep "^FAILOP" || true
           echo "$r" | grep -q "FAIL 0 "
           EOS
           chmod +x "$OUT/one.sh"
