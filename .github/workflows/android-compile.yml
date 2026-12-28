@@ -297,6 +297,10 @@ jobs:
           "$OUT/test_objc_fpret" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_objc_fpret" | tee objc_fpret.txt
           grep -q "exit 3" objc_fpret.txt
           echo "OBJC FPRET OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_initfunc" tests/android/test_initfunc.c -ldl
+          "$OUT/test_initfunc" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_init" | tee initfunc.txt
+          grep -q "exit 42" initfunc.txt
+          echo "INITFUNC OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_mmapfile" tests/android/test_mmapfile.c -ldl
           "$OUT/test_mmapfile" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_mmapfile" | tee mmapfile.txt
           grep -q "exit 65" mmapfile.txt

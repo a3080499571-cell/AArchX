@@ -96,6 +96,82 @@ int ocerz_android_objc_register(void);
 int ocerz_android_objc_register_classes(const char *path, uint64_t slide);
 int ocerz_android_objc_run_loads(const char *path, uint64_t slide);
 
+/* Run the image's C++ static constructors: the function pointers in every
+ * __mod_init_func section (S_MOD_INIT_FUNC_POINTERS, type 9) and the offsets
+ * in __init_offsets (S_INIT_FUNC_OFFSETS, type 22, relative to the image's
+ * base, as arm64e images use).  dyld runs these just before main, after the
+ * +load methods; nothing in the Android port did, so every C++ global with a
+ * constructor (an iostream, a std::string, a table) came up zeroed and a
+ * program that used it faulted or misbehaved.  Order: the image's sections in
+ * header order, entries in order; a dylib's constructors are not run (the
+ * dylib path only registers ObjC content). */
+static int android_run_init_funcs(const char *path, uint64_t slide)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    struct mach_header_64 mh;
+    if (read(fd, &mh, sizeof mh) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu) {
+        close(fd);
+        return 0;
+    }
+    uint8_t *cmds = (uint8_t *)malloc(mh.sizeofcmds);
+    if (!cmds) { close(fd); return 0; }
+    if (pread(fd, cmds, mh.sizeofcmds, (off_t)sizeof mh) != (ssize_t)mh.sizeofcmds) {
+        free(cmds); close(fd); return 0;
+    }
+    close(fd);
+
+    struct { uint64_t addr, size; uint32_t type; } inits[16];
+    int ninits = 0;
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < mh.ncmds; i++) {
+        if (at + 8 > mh.sizeofcmds) break;
+        uint32_t cmd, cmdsize;
+        memcpy(&cmd, cmds + at, 4);
+        memcpy(&cmdsize, cmds + at + 4, 4);
+        if (cmdsize < 8 || at + cmdsize > mh.sizeofcmds) break;
+        if (cmd == 0x19u && cmdsize >= sizeof(struct segment_command_64)) {
+            struct segment_command_64 sc;
+            memcpy(&sc, cmds + at, sizeof sc);
+            uint32_t so = at + (uint32_t)sizeof(struct segment_command_64);
+            for (uint32_t k = 0; k < sc.nsects && so + sizeof(struct section_64) <= at + cmdsize;
+                 k++, so += sizeof(struct section_64)) {
+                struct section_64 s;
+                memcpy(&s, cmds + so, sizeof s);
+                uint32_t type = s.flags & 0xffu;
+                if ((type == 9u || type == 22u) && ninits < (int)(sizeof inits / sizeof inits[0])) {
+                    inits[ninits].addr = s.addr + slide;
+                    inits[ninits].size = s.size;
+                    inits[ninits].type = type;
+                    ninits++;
+                }
+            }
+        }
+        at += cmdsize;
+    }
+    free(cmds);
+    int ran = 0;
+    OcerzVM *vm = &g_vm;
+    for (int i = 0; i < ninits; i++) {
+        uint64_t n = inits[i].size / 8;
+        for (uint64_t k = 0; k < n; k++) {
+            uint64_t fn;
+            if (inits[i].type == 9u)
+                fn = ocerz_ld(inits[i].addr + k * 8, 8);
+            else {   /* S_INIT_FUNC_OFFSETS: a 32-bit offset from the image base */
+                uint32_t off = (uint32_t)ocerz_ld(inits[i].addr + k * 4, 4);
+                fn = off ? g_vm.image.vmaddr_lo + slide + off : 0;
+            }
+            if (!fn)
+                continue;
+            ocerz_vm_call(vm, fn, NULL, 0, vm->stack_hi);
+            ran++;
+        }
+    }
+    return ran;
+}
+
 /* Identity guest memory (guest_base == 0): the guest then sees the host's own addresses, which is
    what an Objective-C object of the host runtime needs (the guest dereferences its isa).  Chosen by
    OCERZ_IDENTITY=1 or by calling ocerz_android_set_identity(1) before the first run.  The arena must
@@ -228,6 +304,9 @@ int ocerz_android_run(const char *path, int argc, char **argv, char **envp)
         int nl = ocerz_android_objc_run_loads(path, g_vm.image.slide);
         if (nl > 0)
             fprintf(stderr, "ocerz: objc +load methods run: %d\n", nl);
+        int ni = android_run_init_funcs(path, g_vm.image.slide);
+        if (ni > 0)
+            fprintf(stderr, "ocerz: C++ static initializers run: %d\n", ni);
     }
     g_vm.cpu.rip = g_vm.image.entry;
     return ocerz_vm_run(&g_vm);
