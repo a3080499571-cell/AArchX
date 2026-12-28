@@ -1030,14 +1030,20 @@ static void tier_start(OcerzVM *vm)
         if (!at_exit)
             atexit(ocerz_tier_final);
         at_exit = 1;
-        fprintf(stderr, "ocerz: TIER[%d] sampler started\n", (int)getpid());
     }
+#if defined(__APPLE__)
+    if (getenv("OCERZ_TIER_LOG"))
+        fprintf(stderr, "ocerz: TIER[%d] sampler started\n", (int)getpid());
     pthread_t t;
     pthread_attr_t at;
     pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     pthread_create(&t, &at, tier_sampler_main, vm);
     pthread_attr_destroy(&at);
+#else
+    /* Off macOS there is no mach thread_info / thread_get_state to sample with: tier promotion is driven by
+     * the in-JIT counter trigger instead (src/jit.c, tier_tick_on / tier_budget), so no sampler thread. */
+#endif
 }
 
 /* The dispatcher calls this for every block a fork's child translates (src/jit.c, ocerz_jit_step): the child is given
