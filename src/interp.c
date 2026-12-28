@@ -1299,11 +1299,15 @@ static int op_atomic(OcerzVM *vm, OcerzCPU *cpu, const X86Insn *insn)
             return OCERZ_STEP_OK;
         }
         uint64_t d = ocerz_read_op(cpu, insn, &insn->ops[0]);
-        ocerz_flags_sub(cpu, size, d, acc, 0, d - acc);
+        /* Flags compare the accumulator with the destination: acc - dest
+           (hardware, verified with qemu and the BiNit dataset). */
+        ocerz_flags_sub(cpu, size, acc, d, 0, acc - d);
         if (ocerz_trunc(acc, size) == ocerz_trunc(d, size)) {
             uint64_t src = ocerz_read_op(cpu, insn, &insn->ops[1]);
+            /* On a match the destination becomes src and the accumulator is
+               unchanged.  When the destination IS the accumulator's register
+               (cmpxchg al, bl writes al), writing acc back here would undo it. */
             ocerz_write_op(cpu, insn, &insn->ops[0], src);
-            write_acc(cpu, size, acc);
         } else {
             write_acc(cpu, size, d);
         }

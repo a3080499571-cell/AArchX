@@ -53,12 +53,16 @@ FL = {'CF': 0, 'PF': 1, 'AF': 2, 'ZF': 3, 'SF': 4, 'OF': 5}
 regs = ['rax', 'rbx', 'rcx', 'rdx', 'r8', 'r9', 'rbp', 'rsp']
 
 def skip(instruction: str) -> bool:
+    """Rows whose oracle value is not a property of the x86 semantics."""
     s = instruction.strip().lower()
     if 'cmpxchg16b' in s:
         return True
     if s.startswith(('shld ', 'shrd ')):
         parts = s.split(',')
-        if len(parts) == 3 and 'word ptr' in parts[0]:
+        if len(parts) == 3 and 'word ptr' in parts[0] and parts[2].strip() != 'cl':
+            # 16-bit shld/shrd with a count >= the operand width is undefined
+            # (SDM).  The dataset also carries CL counts: those are filtered
+            # per state below, where CL is known.
             try:
                 c = int(parts[2].strip(), 0) & 31
             except ValueError:
@@ -80,7 +84,7 @@ for tcid, opcode, instr, undef, states in con.execute("""
     um = 0
     for u in (undef or []):
         um |= 1 << FL.get(u, 31)
-    cases[tcid] = (opcode, um, json.loads(states))
+    cases[tcid] = (opcode, um, json.loads(states), instr)
 
 where = f"where tr.state_index = {state_idx}" if mode == 'state' else ''
 if shard[1] > 1:
@@ -91,6 +95,15 @@ res = con.execute(f"""
     from test_results tr {where}
     order by tr.test_case_id, tr.state_index
 """)
+
+def is_word_shift_cl(instruction: str) -> bool:
+    """16-bit shld/shrd whose count comes from CL (SDM: undefined when CL >= 16).
+
+    Seen through the mnemonic text, not the opcode bytes: the opcode can carry a
+    REX prefix (0x43 before 0f) that a prefix-based match misses.
+    """
+    s = instruction.strip().lower()
+    return s.startswith(('shld ', 'shrd ')) and 'word ptr' in s and s.endswith(', cl')
 
 def v(d, k):
     return str(d[k]) if d is not None and k in d else '-'
@@ -106,10 +119,14 @@ with open(out, 'w') as f:
             case = cases.get(tcid)
             if case is None:
                 continue
-            opcode, um, states = case
+            opcode, um, states, instr = case
             if sidx >= len(states):
                 continue
             st = states[sidx]
+            if is_word_shift_cl(instr):
+                # 16-bit shld/shrd with CL >= 16: undefined per the SDM
+                if (st.get('rcx', 0) & 31) >= 16:
+                    continue
             init = [str(st.get(r, 0)) for r in regs] + [str(st.get('flag', 0)),
                     ('1' if 'mem0_value' in st else '0'), str(st.get('mem0_value', 0))]
             if exc:
