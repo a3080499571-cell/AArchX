@@ -29,6 +29,8 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/select.h>
+#include <sys/random.h>
+#include <sys/statfs.h>
 #include <sys/resource.h>
 #include <sys/sysinfo.h>
 #include <netinet/in.h>
@@ -1038,6 +1040,75 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             ssize_t r = (ssize_t)syscall(SYS_pwrite64, (int)(int64_t)a[0], guest_ptr(a[1]), (size_t)a[2], (off_t)a[3]);
             if (r < 0) { ret_err(cpu, errno); break; }
             ret_ok(cpu, (uint64_t)r);
+            break;
+        }
+        case 58: {             /* readlink(path, buf, len) */
+            ssize_t r = readlink((const char *)guest_ptr(a[0]), (char *)guest_ptr(a[1]), (size_t)a[2]);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, (uint64_t)r);
+            break;
+        }
+        case 57: {             /* symlink(target, path) */
+            if (symlink((const char *)guest_ptr(a[0]), (const char *)guest_ptr(a[1])) < 0) {
+                ret_err(cpu, errno); break;
+            }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 16: {             /* chown(path, uid, gid) */
+            int r = (int)syscall(SYS_fchownat, AT_FDCWD, (const char *)guest_ptr(a[0]),
+                                 (uid_t)a[1], (gid_t)a[2], 0);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 123: {            /* fchown(fd, uid, gid) */
+            int r = (int)syscall(SYS_fchown, (int)(int64_t)a[0], (uid_t)a[1], (gid_t)a[2]);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 124: {            /* fchmod(fd, mode) */
+            int r = (int)syscall(SYS_fchmod, (int)(int64_t)a[0], (mode_t)a[1]);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 500: {            /* getentropy(buf, len) -- may be done in chunks of 256 */
+            uint64_t done = 0;
+            int e = 0;
+            while (done < a[1]) {
+                size_t n = (size_t)(a[1] - done) > 256 ? 256 : (size_t)(a[1] - done);
+                int r = getentropy((char *)guest_ptr(a[0] + done), n);
+                if (r < 0) { e = errno; break; }
+                done += n;
+            }
+            if (e) { ret_err(cpu, e); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 157:              /* statfs(path, buf) */
+        case 158: {            /* fstatfs(fd, buf) -- Darwin 64-bit struct statfs: 2160 bytes */
+            struct statfs st;
+            int r = num == 157 ? statfs((const char *)guest_ptr(a[0]), &st)
+                               : fstatfs((int)(int64_t)a[0], &st);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            uint8_t b[2160];
+            memset(b, 0, sizeof b);
+            memcpy(b + 0, &st.f_bsize, 4);
+            memcpy(b + 4, &st.f_bsize, 4);   /* Darwin f_iosize: the optimal transfer size, f_bsize here */
+            memcpy(b + 8, &st.f_blocks, 8);
+            memcpy(b + 16, &st.f_bfree, 8);
+            memcpy(b + 24, &st.f_bavail, 8);
+            memcpy(b + 32, &st.f_files, 8);
+            memcpy(b + 40, &st.f_ffree, 8);
+            memcpy(b + 72, &st.f_type, 4);      /* f_fsid(8)+f_owner(8)+f_type */
+            memcpy(b + 76, &st.f_flags, 4);
+            /* f_fstypename at 80, f_mntonname at 112(1024), f_mntfromname at 1136(1024) */
+            b[80] = 0;
+            for (int i = 0; i < 2160; i++)
+                ocerz_st(a[1] + (uint64_t)i, 1, b[i]);
+            ret_ok(cpu, 0);
             break;
         }
         case 93: {             /* select(nfds, readfds, writefds, exceptfds, timeout) -- Darwin fd_set is 32-bit words */
