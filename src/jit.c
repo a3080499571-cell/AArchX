@@ -17941,14 +17941,14 @@ static uint32_t *cond_short_site(uint32_t *to_taken, int taken_rec, int body_edg
 {
     /* A backward edge with the tier tick in its chain tail must go through the tail (the tick sits before the
      * chain patch); a direct short link would skip the counter. */
-    if (poll && tier_tick_on() && !g_xlat_mode32 && body_edge)
+    if (poll && tier_tick_on() && !g_xlat_mode32 && !g_tier2 && g_pin_class == 3 && body_edge)
         return NULL;
     return (taken_rec || !body_edge || g_l0_dirty) ? NULL : to_taken;
 }
 
 static int side_stub_has_work(int k)
 {
-    if (tier_tick_on() && !g_xlat_mode32 && g_side[k].taken <= g_side[k].jcc_rip && g_side[k].taken <= g_blk_last_rip)
+    if (tier_tick_on() && !g_xlat_mode32 && !g_tier2 && g_pin_class == 3 && g_side[k].taken <= g_side[k].jcc_rip && g_side[k].taken <= g_blk_last_rip)
         return 1;   /* the tick in its chain tail must not be short-linked past */
     if (g_side[k].rec) return 1;
     if (g_side[k].fpb >= 0 && g_side[k].fpb_chk) return 1;
@@ -22488,7 +22488,7 @@ static uint32_t *emit_body_chain_tail(A64Buf *b, uint64_t target_rip, int poll,
         intr = a64_label(b);
         a64_cbnz(b, 0, JT1, 0);
     }
-    if ((poll || target_rip <= g_blk_last_rip) && tier_tick_on() && !g_xlat_mode32 && g_n_tier_tick < TIER_TICK_MAX) {
+    if ((poll || target_rip <= g_blk_last_rip) && tier_tick_on() && !g_xlat_mode32 && !g_tier2 && g_pin_class == 3 && g_n_tier_tick < TIER_TICK_MAX) {
         a64_ldr(b, 4, JT1, 20, (uint32_t)offsetof(OcerzCPU, tier_budget));
         a64_sub_imm(b, 0, JT1, JT1, 1);
         a64_str(b, 4, JT1, 20, (uint32_t)offsetof(OcerzCPU, tier_budget));
@@ -27464,7 +27464,7 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
                 g_isl_floor = g_isl_was = jit->hot_isl;
             }
         }
-        if (!g_place_pro && !g_split && tier_tick_on() && !g_xlat_mode32 && n > 0) {
+        if (!g_place_pro && !g_split && tier_tick_on() && !g_xlat_mode32 && !g_tier2 && g_pin_class == 3 && n > 0) {
             const X86Insn *st = &blk->insns[n - 1];
             int selfj = (st->op == OCERZ_OP_JCC || st->op == OCERZ_OP_JMP) && st->nops == 1 &&
                         st->ops[0].kind == OCERZ_OPK_IMM && st->ops[0].imm == rip;
