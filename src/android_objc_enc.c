@@ -362,8 +362,18 @@ static const char *ob_conv(const char *p, ObOut *o, int where, int *rc, int *spe
         *rc = OCERZ_OBJC_BITFIELD;
         return NULL;
     case 'D':
-        *rc = OCERZ_OBJC_LONG_DOUBLE;
-        return NULL;
+        /* long double (x86_64 returns it on ST0, an argument on the stack).
+           The ABI notation has a D class and abi.c handles both directions, so
+           a method whose signature mentions long double now crosses instead of
+           being refused.  Only at the top level: inside a structure the three
+           out struct classes' members are 8 bytes at most and the notation's
+           struct layout has no D member. */
+        if (where == OB_MEMBER) {
+            *rc = OCERZ_OBJC_LONG_DOUBLE;
+            return NULL;
+        }
+        ob_put(o, 'D');
+        return p + 1;
     case 'j':
         *rc = OCERZ_OBJC_COMPLEX;
         return NULL;

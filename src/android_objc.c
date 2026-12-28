@@ -181,6 +181,7 @@ int ocerz_android_objc_msgsend_kind(OcerzCPU *cpu, int kind)
 
     int is_super = kind == 2 || kind == 3;
     int is_stret = kind == 4;
+    int is_fpret = kind == 5;
     uint64_t recv = is_stret ? cpu->gpr[OCERZ_RSI] : cpu->gpr[OCERZ_RDI];
     uint64_t sel = is_stret ? cpu->gpr[OCERZ_RDX] : cpu->gpr[OCERZ_RSI];
     if (!recv)
@@ -236,6 +237,14 @@ int ocerz_android_objc_msgsend_kind(OcerzCPU *cpu, int kind)
             return OCERZ_EUNSUP;
     }
 
+    if (is_fpret && (!have || sig.ret != 'D')) {
+        /* a fpret send whose method encoding is not readable: answer with a
+           generic integer result (the caller will read ST0 garbage rather than
+           nothing); x87 stack is left as it was. */
+        const char *gen = "l(LLLLLL)";
+        if (ocerz_abi_parse(gen, &sig) == 0)
+            have = 1;
+    }
     void *fn = find_host(kind == 2 ? "_objc_msgSendSuper" :
                          kind == 3 ? "_objc_msgSendSuper2" : "_objc_msgSend");
     if (!fn)
@@ -277,6 +286,12 @@ int ocerz_android_objc_register(void)
     ocerz_android_bridge_register_objc("_objc_msgSendSuper", 2);
     ocerz_android_bridge_register_objc("_objc_msgSendSuper2", 3);
     ocerz_android_bridge_register_objc("_objc_msgSend_stret", 4);
+    /* _objc_msgSend_fpret: an Objective-C method returning long double.  On
+       x86_64 the result comes back on the x87 stack, and the ABI engine's D
+       class writes it there (ocerz_abi_write_result).  The send's arguments
+       are the ordinary ones (recv, sel, ...), so it is an ordinary send whose
+       method encoding says D; kind 5. */
+    ocerz_android_bridge_register_objc("_objc_msgSend_fpret", 5);
     return n;
 }
 
