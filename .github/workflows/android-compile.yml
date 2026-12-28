@@ -76,6 +76,7 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_forward tests/android/test_objc_forward.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_exc_term tests/android/test_exc_term.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_exc_foreign tests/android/test_exc_foreign.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_exit_main tests/android/test_exit_main.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_commpage tests/android/test_commpage.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_dylib_chain tests/android/test_dylib_chain.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_initfunc tests/android/test_initfunc.c -ldl
@@ -165,6 +166,7 @@ jobs:
             out/test_objc_forward
             out/test_exc_term
             out/test_exc_foreign
+            out/test_exit_main
             out/test_commpage
             out/test_dylib_chain
             out/test_initfunc
@@ -238,6 +240,7 @@ jobs:
             tests/android/data/x86_exc_unexp
             tests/android/data/x86_exc_term
             tests/android/data/x86_exc_foreign
+            tests/android/data/x86_exit_main
             tests/android/data/x86_arg6
             tests/android/data/loopbench
             tests/android/data/manyblocks
@@ -550,6 +553,10 @@ jobs:
           "$OUT/test_chained" "$OUT/libocerz.so" "$PWD/tests/android/data/chained/main_chained" | tee chained.txt
           grep -q "CHAINED OK" chained.txt
           echo "CHAINED OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_exit_main" tests/android/test_exit_main.c -ldl
+          "$OUT/test_exit_main" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_exit_main" | tee exit_main.txt
+          grep -q "EXIT SHIM 7" exit_main.txt
+          echo "EXIT MAIN OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_exc_term" tests/android/test_exc_term.c -ldl
           "$OUT/test_exc_term" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_exc_term" | tee exc_term.txt
           grep -q "exit 77" exc_term.txt

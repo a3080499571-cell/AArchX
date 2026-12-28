@@ -96,6 +96,7 @@ int ocerz_android_objc_register(void);
 int ocerz_android_objc_register_classes(const char *path, uint64_t slide);
 int ocerz_android_objc_run_loads(const char *path, uint64_t slide);
 void ocerz_android_dylib_run_inits(void);
+int ocerz_android_bridge_lookup(const char *name);
 
 /* Run the image's C++ static constructors: the function pointers in every
  * __mod_init_func section (S_MOD_INIT_FUNC_POINTERS, type 9) and the offsets
@@ -337,7 +338,18 @@ int ocerz_android_run(const char *path, int argc, char **argv, char **envp)
             envc++;
         uint64_t apple_arr = envp_arr + (envc + 1) * 8;
         /* exit stub: mov edi,eax; mov eax,0x2000001; syscall; hlt */
-        static const uint8_t exit_stub[] = { 0x89, 0xc7, 0xb8, 0x01, 0x00, 0x00, 0x02, 0x0f, 0x05, 0xf4 };
+        /* exit stub: mov edi, eax ; mov eax, <call> ; syscall ; hlt.  When the
+           host bridge has an `_exit` entry (Machlator registers one: the C
+           library's exit(), which runs the __cxa_atexit handlers), main's
+           return calls it -- on macOS main returns into libSystem's start,
+           which calls exit(main's result).  Without it, the raw exit syscall,
+           as before. */
+        uint8_t exit_stub[10] = { 0x89, 0xc7, 0xb8, 0x01, 0x00, 0x00, 0x02, 0x0f, 0x05, 0xf4 };
+        int exit_entry = ocerz_android_bridge_lookup("_exit");
+        if (exit_entry >= 0) {
+            uint32_t v = (3u << 24) | (uint32_t)exit_entry;
+            memcpy(exit_stub + 3, &v, 4);
+        }
         uint64_t stub = ocerz_map_anywhere(0x1000, PROT_READ | PROT_WRITE);
         if (stub) {
             memcpy(ocerz_g2h(stub), exit_stub, sizeof exit_stub);
