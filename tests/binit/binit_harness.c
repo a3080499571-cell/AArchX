@@ -24,7 +24,7 @@
 #define CF_TGT    0x666666661042ull
 
 static OcerzVM g_vm;
-static int g_fail, g_total, g_unsup, g_err, g_trap;
+static int g_fail, g_total, g_unsup, g_err, g_trap, g_exc_total, g_exc_ok;
 static long long cur_tcid;
 static char cur_ophex[64];
 static sigjmp_buf g_jb;
@@ -58,7 +58,8 @@ int main(int argc, char **argv)
         long long tcid; unsigned long long undef;
         char ophex[64];
         unsigned long long ir[8], iflag, imemp, imemv;
-        char fr[8][32]; char ffl[32], fmemp[8], fmemv[32];
+        char fr[8][32]; char ffl[32], fmemp[8], fmemv[32]; char fex[48];
+        fex[0] = 0;
         char *p = line, *end;
         tcid = strtoll(p, &end, 10); if (end==p) continue; p = end;
         while (*p==' ') p++;
@@ -72,6 +73,7 @@ int main(int argc, char **argv)
         while(*p==' ')p++; { char *q=ffl; while(*p && *p!=' ') *q++=*p++; *q=0; }
         while(*p==' ')p++; { char *q=fmemp; while(*p && *p!=' ') *q++=*p++; *q=0; }
         while(*p==' ')p++; { char *q=fmemv; while(*p && *p!=' ') *q++=*p++; *q=0; }
+        while(*p==' ')p++; { char *q=fex; while(*p && *p!=' ' && *p!='\n' && *p!='\r') *q++=*p++; *q=0; }
 
         if (tcid != last_tcid) {
             last_tcid = (int)tcid;
@@ -112,6 +114,18 @@ int main(int argc, char **argv)
                 if (rc != OCERZ_STEP_OK) break;
             }
         }
+        int want_exc = (fex[0] && strcmp(fex, "-") != 0);
+        if (want_exc) {
+            /* Exception outcome: the dataset records that the instruction raised
+               the named fault, not a final state.  AArchX reports it by stopping
+               the step (FATAL / REDIRECT) or by delivering a signal. A normal
+               completion is a mismatch in the opposite direction. */
+            int got_exc = (crashed || rc != OCERZ_STEP_OK);
+            g_exc_total++;
+            if (got_exc) { g_exc_ok++; continue; }
+            g_fail++; printf("FAIL tcid=%lld op=%s want-exc=%s but completed normally\n", tcid, ophex, fex);
+            continue;
+        }
         if (crashed) { g_trap++; printf("CRASH tcid=%lld %s\n", cur_tcid, cur_ophex); continue; }
         if (steps >= 16) { g_err++; printf("HANG tcid=%lld %s\n", tcid, ophex); continue; }
         if (rc != OCERZ_STEP_OK) { g_unsup++; printf("RC=%d tcid=%lld %s\n", rc, tcid, ophex); continue; }
@@ -143,6 +157,7 @@ int main(int argc, char **argv)
         }
         if (bad) { g_fail++; printf("FAIL tcid=%lld op=%s %s\n", tcid, ophex, why); }
     }
-    printf("TOTAL %d FAIL %d UNSUP %d ERR %d TRAP %d\n", g_total, g_fail, g_unsup, g_err, g_trap);
+    printf("TOTAL %d FAIL %d UNSUP %d ERR %d TRAP %d EXC_WANT %d EXC_GOT %d\n",
+           g_total, g_fail, g_unsup, g_err, g_trap, g_exc_total, g_exc_ok);
     return 0;
 }

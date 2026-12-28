@@ -605,7 +605,12 @@ jobs:
 
   binit-check:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 40
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+        shards: [4]
     steps:
       - uses: actions/checkout@v4
 
@@ -636,10 +641,13 @@ jobs:
           python3 tools/macho2elf.py src/abicall.s "$OUT/abicall.s"
           clang $FLAGS -c "$OUT/abicall.s" -o "$OUT/obj/abicall.o"
           clang -target aarch64-linux-gnu -march=armv8.1-a -O2 -Iinclude tests/binit/binit_harness.c "$OUT/obj"/*.o -o "$OUT/binit_harness" -lm -lpthread
-          python3 tests/binit/export.py /tmp/binit "$OUT/cases.txt" 0
+          # Full dataset (all 1.7M states), sharded over 4 matrix jobs; each job
+          # exports only its slice with --shard K/N.
+          k="${{ matrix.shard }}"; n="${{ matrix.shards }}"
+          python3 tests/binit/export.py /tmp/binit "$OUT/cases.txt" --all --shard "$k/$n"
           "$OUT/binit_harness" "$OUT/cases.txt" 0 | tee "$OUT/binit_out.txt" | tail -8
           grep -q "FAIL 0" "$OUT/binit_out.txt"
-          echo "BINIT OK"
+          echo "BINIT SHARD $k/$n OK"
 
   bintests-check:
     runs-on: ubuntu-24.04-arm
