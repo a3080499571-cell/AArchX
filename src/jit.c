@@ -22399,9 +22399,11 @@ static void *body_entry_for(const JitBlock *t, uint64_t src_sig)
      * free to leave JMEMBASE holding anything.  A jcc that was flipped turns
      * the source block into a two-path block whose side edge is chained through
      * this function, which is how CoreMark's state CRC began to come out wrong.
-     * Measured on CoreMark (ITERATIONS=5000, 5 runs): with the handoff off it is
-     * 26.2k iter/s against 24.5k with it on -- no loss, so it stays off unless
-     * OCERZ_HOIST_HANDOFF=1 asks for it. */
+     * Safely re-enabled in milestone 41: a block that calls or returns, or that
+     * was flipped, is given hoist_sig 0 by the block builder (below), so no
+     * edge out of it takes the noreload entry; the handoff only fires between
+     * blocks with the same non-zero signature and no third hoisted base.
+     * OCERZ_NO_HOIST_HANDOFF=1 turns it off. */
     static int on = -1; if (on < 0) on = getenv("OCERZ_NO_HOIST_HANDOFF") ? 0 : 1;
     if (on && src_sig && t->hoist_sig == src_sig && t->body_noreload && ((src_sig >> 24) & 0xff) == 0)
         return (void *)t->body_noreload;
