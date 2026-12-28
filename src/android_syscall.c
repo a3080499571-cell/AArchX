@@ -2027,6 +2027,36 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             ret_ok(cpu, (uint64_t)nc);
             break;
         }
+        case 120:              /* readv(fd, iov, iovcnt) */
+        case 121: {            /* writev(fd, iov, iovcnt) -- struct iovec is the
+                                   same 16 bytes ({void *base; size_t len}) on
+                                   Darwin x86_64 and Linux aarch64; the base
+                                   pointers are guest addresses */
+            int is_write = num == 121;
+            int fd = (int)(int64_t)a[0];
+            uint64_t giov = a[1];
+            int cnt = (int)(int64_t)a[2];
+            if (cnt < 0 || cnt > 1024) { ret_err(cpu, EINVAL); break; }
+            struct iovec siov[16];
+            struct iovec *iovp = siov;
+            if (cnt > 16) {
+                iovp = (struct iovec *)malloc(sizeof(struct iovec) * (size_t)cnt);
+                if (!iovp) { ret_err(cpu, ENOMEM); break; }
+            }
+            for (int i = 0; i < cnt; i++) {
+                uint64_t e = giov + (uint64_t)i * 16;
+                uint64_t base = ocerz_ld(e, 8);
+                uint64_t len = ocerz_ld(e + 8, 8);
+                iovp[i].iov_base = base ? guest_ptr(base) : NULL;
+                iovp[i].iov_len = (size_t)len;
+            }
+            long r = syscall(is_write ? SYS_writev : SYS_readv, fd, iovp, cnt);
+            int e = errno;
+            if (iovp != siov) free(iovp);
+            if (r < 0) { ret_err(cpu, e); break; }
+            ret_ok(cpu, (uint64_t)r);
+            break;
+        }
         case 28:               /* sendmsg(fd, msg, flags) */
         case 27: {             /* recvmsg(fd, msg, flags) -- Darwin's msghdr layout */
             /* Darwin x86_64 struct msghdr (48 bytes): msg_name(8) 0,
