@@ -115,6 +115,57 @@ static int class_registration_ready(void)
            g_host.class_addMethod && g_host.sel_registerName;
 }
 
+/* ---- guest method type encodings ------------------------------------------
+ * Machlator's runtime does not keep a method's type encoding:
+ * method_getTypeEncoding answers the fixed "v@:" for every method.  A guest
+ * class's own methods would then be sent through the bridge with the wrong ABI
+ * signature (only the receiver and selector), and arguments would arrive as
+ * zero.  The class registrar sees each guest method's real encoding when it
+ * recreates the class; keep them here, keyed by host class and selector, and
+ * let signature_for_class use them before the host's answer.  Class methods are
+ * registered on the metaclass, which is what object_getClass(class object)
+ * returns, so the same table covers them. */
+struct oc_type_ent {
+    void *cls;
+    void *sel;
+    char *types;
+};
+static struct oc_type_ent *g_type_ents;
+static int g_type_n, g_type_cap;
+
+static void oc_type_remember(void *cls, void *sel, const char *types)
+{
+    if (!cls || !sel || !types || !*types)
+        return;
+    for (int i = 0; i < g_type_n; i++) {
+        if (g_type_ents[i].cls == cls && g_type_ents[i].sel == sel) {
+            free(g_type_ents[i].types);
+            g_type_ents[i].types = strdup(types);
+            return;
+        }
+    }
+    if (g_type_n == g_type_cap) {
+        int nc = g_type_cap ? g_type_cap * 2 : 64;
+        struct oc_type_ent *ne = (struct oc_type_ent *)realloc(g_type_ents, (size_t)nc * sizeof *ne);
+        if (!ne)
+            return;
+        g_type_ents = ne;
+        g_type_cap = nc;
+    }
+    g_type_ents[g_type_n].cls = cls;
+    g_type_ents[g_type_n].sel = sel;
+    g_type_ents[g_type_n].types = strdup(types);
+    g_type_n++;
+}
+
+static const char *oc_type_lookup(void *cls, void *sel)
+{
+    for (int i = 0; i < g_type_n; i++)
+        if (g_type_ents[i].cls == cls && g_type_ents[i].sel == sel)
+            return g_type_ents[i].types;
+    return NULL;
+}
+
 /* The ABI signature of the method `sel` of the object `recv`, as a notation in
    `notation`.  Returns 0 on success, -1 when the method or its encoding is not
    available (the caller then falls back to a generic signature). */
@@ -122,10 +173,15 @@ static int signature_for_class(void *cls, void *sel, char *notation, int cap)
 {
     if (!host_ready() || !cls || !sel)
         return -1;
-    void *m = g_host.class_getInstanceMethod(cls, sel);
-    if (!m)
-        return -1;
-    const char *types = g_host.method_getTypeEncoding(m);
+    const char *types = NULL;
+    for (void *c = cls; c && !types; c = g_host.class_getSuperclass ? g_host.class_getSuperclass(c) : NULL)
+        types = oc_type_lookup(c, sel);
+    if (!types) {
+        void *m = g_host.class_getInstanceMethod(cls, sel);
+        if (!m)
+            return -1;
+        types = g_host.method_getTypeEncoding(m);
+    }
     if (!types || !*types)
         return -1;
     return ocerz_android_objc_notation(types, notation, (size_t)cap, NULL) == 0 ? 0 : -1;
@@ -527,6 +583,7 @@ static void objc_register_method_list_ex(void *host_cls, uint64_t list_addr, int
             g_host.class_replaceMethod(host_cls, sel, callback, types);
         else
             g_host.class_addMethod(host_cls, sel, callback, types);
+        oc_type_remember(host_cls, sel, types);
     }
 }
 
