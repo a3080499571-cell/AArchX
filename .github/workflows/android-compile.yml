@@ -71,6 +71,35 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_exc tests/android/test_exc.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_multi_run tests/android/test_multi_run.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_arg6 tests/android/test_arg6.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_commpage tests/android/test_commpage.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_dylib_chain tests/android/test_dylib_chain.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_initfunc tests/android/test_initfunc.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_kevent64 tests/android/test_kevent64.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_kqueue tests/android/test_kqueue.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_lcmain tests/android/test_lcmain.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_ld tests/android/test_ld.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_machtrap tests/android/test_machtrap.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_mmapwr tests/android/test_mmapwr.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_cat tests/android/test_objc_cat.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_fpret tests/android/test_objc_fpret.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_load tests/android/test_objc_load.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_superstret tests/android/test_objc_superstret.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_rpath tests/android/test_rpath.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_syscalls10 tests/android/test_syscalls10.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_syscalls11 tests/android/test_syscalls11.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_syscalls12 tests/android/test_syscalls12.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_syscalls13 tests/android/test_syscalls13.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_syscalls14 tests/android/test_syscalls14.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_syscalls15 tests/android/test_syscalls15.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_syscalls2 tests/android/test_syscalls2.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_syscalls3 tests/android/test_syscalls3.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_syscalls4 tests/android/test_syscalls4.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_syscalls5 tests/android/test_syscalls5.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_syscalls6 tests/android/test_syscalls6.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_syscalls7 tests/android/test_syscalls7.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_syscalls8 tests/android/test_syscalls8.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_syscalls9 tests/android/test_syscalls9.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_sysctl2 tests/android/test_sysctl2.c -ldl
 
       - name: Inspect the shared library
         run: |
@@ -171,6 +200,29 @@ jobs:
             tests/android/data/x86_arg6
             tests/android/data/loopbench
             tests/android/data/manyblocks
+            tests/android/data/chaintest
+            tests/android/data/x86_init
+            tests/android/data/x86_kevent64
+            tests/android/data/x86_kqueue
+            tests/android/data/x86_lcmain
+            tests/android/data/x86_machtrap
+            tests/android/data/x86_mmapwr
+            tests/android/data/x86_objc_cat
+            tests/android/data/x86_syscalls2
+            tests/android/data/x86_syscalls3
+            tests/android/data/x86_syscalls4
+            tests/android/data/x86_syscalls5
+            tests/android/data/x86_syscalls6
+            tests/android/data/x86_syscalls7
+            tests/android/data/x86_syscalls8
+            tests/android/data/x86_syscalls9
+            tests/android/data/x86_syscalls10
+            tests/android/data/x86_syscalls11
+            tests/android/data/x86_syscalls12
+            tests/android/data/x86_syscalls13
+            tests/android/data/x86_syscalls14
+            tests/android/data/x86_syscalls15
+            tests/android/data/x86_sysctl2
 
   linux-arm-run:
     runs-on: ubuntu-24.04-arm
