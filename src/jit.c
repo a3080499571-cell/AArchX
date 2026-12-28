@@ -15894,7 +15894,7 @@ static int emit_rmw_mem(A64Buf *b, const X86Insn *insn, uint64_t need,
         if (size == 8) acc = hax; else if (size == 4) a64_mov_reg(b, 0, JTU, hax); else if (size == 2) a64_uxth(b, JTU, hax); else a64_uxtb(b, JTU, hax);
         if (size == 8) a64_subs_reg(b, 1, A64_ZR, JT0, hax, 0); else a64_subs_reg(b, 0, A64_ZR, JT0, acc, 0);
         a64_csel(b, 1, JT2, rs, JT0, A64_EQ);
-        if (need) emit_defer_flags(b, ocerz_cc_pack(OCERZ_CC_SUB, size, 0), JT0, acc);
+        if (need) emit_defer_flags(b, ocerz_cc_pack(OCERZ_CC_SUB, size, 0), acc, JT0);
         if (size == 8) a64_csel(b, 1, hax, hax, JT0, A64_EQ);
         else if (size == 4) a64_csel(b, 1, hax, acc, JT0, A64_EQ);
         else { a64_csel(b, 1, JT1, acc, JT0, A64_EQ); a64_bfi(b, 1, hax, JT1, 0, size * 8); }

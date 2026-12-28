@@ -1292,7 +1292,9 @@ static int op_atomic(OcerzVM *vm, OcerzCPU *cpu, const X86Insn *insn)
             uint64_t src = ocerz_read_op(cpu, insn, &insn->ops[1]);
             uint64_t seen = acc;
             int ok = ocerz_atomic_cmpxchg(addr, size, &seen, src);
-            ocerz_flags_sub(cpu, size, seen, acc, 0, seen - acc);
+            /* Intel hardware compares the accumulator with the destination: flags are acc - dest
+               (verified against qemu and the BiNit hardware dataset). */
+            ocerz_flags_sub(cpu, size, acc, seen, 0, acc - seen);
             write_acc(cpu, size, ok ? acc : seen);
             return OCERZ_STEP_OK;
         }

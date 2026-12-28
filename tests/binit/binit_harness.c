@@ -1,0 +1,148 @@
+#define _GNU_SOURCE
+#include "ocerz/cpu.h"
+#include "ocerz/flags.h"
+#include "ocerz/interp.h"
+#include "ocerz/jit.h"
+#include "ocerz/mem.h"
+#include "ocerz/vm.h"
+#include "ocerz/syscall.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <sys/mman.h>
+
+#define G_LO      0x666600000000ull
+#define G_SIZE    0x80000000ull
+#define G_HI      (G_LO + G_SIZE)
+#define CODE_BASE (G_LO + 0x100000ull)
+#define CODE_SIZE 0x3000000ull
+#define DONE      (G_LO + 0x7000000ull)
+#define MEM0_ADDR 0x666666010100ull
+#define CF_TGT    0x666666661042ull
+
+static OcerzVM g_vm;
+static int g_fail, g_total, g_unsup, g_err, g_trap;
+static long long cur_tcid;
+static char cur_ophex[64];
+static sigjmp_buf g_jb;
+static void segv(int sig) { (void)sig; siglongjmp(g_jb, 1); }
+
+int main(int argc, char **argv)
+{
+    const char *path = argc > 1 ? argv[1] : "/tmp/binit/cases_sample.txt";
+    int maxn = argc > 2 ? atoi(argv[2]) : 0;
+    FILE *f = fopen(path, "r");
+    if (!f) { perror("open"); return 2; }
+    if (ocerz_mem_init(G_LO, G_HI) != OCERZ_OK) { fprintf(stderr, "mem_init failed\n"); return 2; }
+    if (ocerz_map_fixed(CODE_BASE, CODE_SIZE, PROT_READ | PROT_WRITE) != OCERZ_OK ||
+        ocerz_map_fixed(DONE, 0x1000, PROT_READ | PROT_WRITE) != OCERZ_OK ||
+        ocerz_map_fixed(0x666666010000ull, 0x2000, PROT_READ | PROT_WRITE) != OCERZ_OK ||
+        ocerz_map_fixed(0x666666660000ull, 0x2000, PROT_READ | PROT_WRITE) != OCERZ_OK) {
+        fprintf(stderr, "map_fixed failed\n"); return 2;
+    }
+    memset(ocerz_g2h(CODE_BASE), 0xcc, CODE_SIZE);
+    *(uint8_t *)ocerz_g2h(DONE) = 0xf4;
+    memset(ocerz_g2h(0x666666661000ull), 0x90, 0x1000);
+    ocerz_vm_init(&g_vm);
+    ocerz_vm_install_handlers(&g_vm);
+    signal(SIGSEGV, segv); signal(SIGBUS, segv); signal(SIGILL, segv);
+    OcerzCPU *cpu = &g_vm.cpu;
+    char line[4096];
+    int last_tcid = -1;
+    uint64_t page_addr = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (maxn && g_total >= maxn) break;
+        long long tcid; unsigned long long undef;
+        char ophex[64];
+        unsigned long long ir[8], iflag, imemp, imemv;
+        char fr[8][32]; char ffl[32], fmemp[8], fmemv[32];
+        char *p = line, *end;
+        tcid = strtoll(p, &end, 10); if (end==p) continue; p = end;
+        while (*p==' ') p++;
+        { char *q = ophex; while (*p && *p!=' ') *q++ = *p++; *q=0; }
+        undef = strtoull(p, &end, 10); p = end;
+        for (int i=0;i<8;i++) { while(*p==' ')p++; ir[i] = strtoull(p,&end,10); p=end; }
+        while(*p==' ')p++; iflag = strtoull(p,&end,10); p=end;
+        while(*p==' ')p++; imemp = strtoull(p,&end,10); p=end;
+        while(*p==' ')p++; imemv = strtoull(p,&end,10); p=end;
+        for (int i=0;i<8;i++) { while(*p==' ')p++; char *q=fr[i]; while(*p && *p!=' ') *q++=*p++; *q=0; }
+        while(*p==' ')p++; { char *q=ffl; while(*p && *p!=' ') *q++=*p++; *q=0; }
+        while(*p==' ')p++; { char *q=fmemp; while(*p && *p!=' ') *q++=*p++; *q=0; }
+        while(*p==' ')p++; { char *q=fmemv; while(*p && *p!=' ') *q++=*p++; *q=0; }
+
+        if (tcid != last_tcid) {
+            last_tcid = (int)tcid;
+            for (;;) { uint64_t dp[64]; int k = ocerz_mem_disarm_all(dp, 64); if (k < 64) break; }
+            int n = 0; unsigned char ob[32];
+            for (const char *h = ophex; h[0] && h[1] && n < 30; h += 2) {
+                char b[3] = { h[0], h[1], 0 };
+                ob[n++] = (unsigned char)strtoul(b, NULL, 16);
+            }
+            uint64_t next = 0x666666661000ull;
+            page_addr = next - (uint64_t)n;
+            uint8_t *c = (uint8_t *)ocerz_g2h(page_addr);
+            memcpy(c, ob, n);
+            int64_t rel = (int64_t)(DONE - (next + 5));
+            uint8_t *j = (uint8_t *)ocerz_g2h(next);
+            j[0] = 0xe9; j[1] = (uint8_t)rel; j[2] = (uint8_t)(rel>>8); j[3] = (uint8_t)(rel>>16); j[4] = (uint8_t)(rel>>24);
+            ocerz_jit_invalidate_all(&g_vm);
+        }
+
+        g_total++;
+        ocerz_cpu_reset(cpu);
+        static const int ridx[8] = { OCERZ_RAX, OCERZ_RBX, OCERZ_RCX, OCERZ_RDX, OCERZ_R8, OCERZ_R9, OCERZ_RBP, OCERZ_RSP };
+        for (int i=0;i<8;i++) cpu->gpr[ridx[i]] = ir[i];
+        cpu->rflags = iflag;
+        if (imemp) *(uint64_t *)ocerz_g2h(MEM0_ADDR) = imemv;
+        if (getenv("BINIT_HI8")) *(uint64_t *)ocerz_g2h(MEM0_ADDR + 8) = 0xC000000000000000ull;
+        cpu->rip = page_addr;
+
+        cur_tcid = tcid; strncpy(cur_ophex, ophex, sizeof cur_ophex - 1); cur_ophex[sizeof cur_ophex - 1] = 0;
+        int rc = OCERZ_STEP_OK, steps = 0;
+        volatile int crashed = 0;
+        int use_interp = getenv("BINIT_INTERP") != NULL;
+        if (sigsetjmp(g_jb, 1)) crashed = 1;
+        else {
+            while (cpu->rip != DONE && steps < 16) {
+                rc = use_interp ? ocerz_interp_step(&g_vm, cpu) : ocerz_jit_step(&g_vm, cpu);
+                steps++;
+                if (rc != OCERZ_STEP_OK) break;
+            }
+        }
+        if (crashed) { g_trap++; printf("CRASH tcid=%lld %s\n", cur_tcid, cur_ophex); continue; }
+        if (steps >= 16) { g_err++; printf("HANG tcid=%lld %s\n", tcid, ophex); continue; }
+        if (rc != OCERZ_STEP_OK) { g_unsup++; printf("RC=%d tcid=%lld %s\n", rc, tcid, ophex); continue; }
+        ocerz_flags_materialize(cpu);
+
+        int bad = 0; char why[512]; why[0] = 0;
+        for (int i=0;i<8;i++) {
+            if (fr[i][0] == '-') continue;
+            unsigned long long e = strtoull(fr[i], NULL, 10);
+            if (cpu->gpr[ridx[i]] != e) {
+                bad = 1; size_t l = strlen(why);
+                snprintf(why + l, sizeof why - l, " r%d exp=%llx got=%llx;", i, e, (unsigned long long)cpu->gpr[ridx[i]]);
+            }
+        }
+        if (ffl[0] != '-') {
+            unsigned long long e = strtoull(ffl, NULL, 10);
+            unsigned long long mask = 0;
+            static const unsigned long long bits[6] = { OCERZ_CF, OCERZ_PF, OCERZ_AF, OCERZ_ZF, OCERZ_SF, OCERZ_OF };
+            for (int i=0;i<6;i++) if (!(undef & (1ull << i))) mask |= bits[i];
+            if ((e & mask) != (cpu->rflags & mask)) {
+                bad = 1; size_t l = strlen(why);
+                snprintf(why + l, sizeof why - l, " flag exp=%llx got=%llx mask=%llx;", e & mask, (unsigned long long)(cpu->rflags & mask), mask);
+            }
+        }
+        if (fmemp[0] == '1' && fmemv[0] != '-') {
+            unsigned long long e = strtoull(fmemv, NULL, 10);
+            unsigned long long got = *(uint64_t *)ocerz_g2h(MEM0_ADDR);
+            if (got != e) { bad = 1; size_t l = strlen(why); snprintf(why + l, sizeof why - l, " mem exp=%llx got=%llx;", e, got); }
+        }
+        if (bad) { g_fail++; printf("FAIL tcid=%lld op=%s %s\n", tcid, ophex, why); }
+    }
+    printf("TOTAL %d FAIL %d UNSUP %d ERR %d TRAP %d\n", g_total, g_fail, g_unsup, g_err, g_trap);
+    return 0;
+}

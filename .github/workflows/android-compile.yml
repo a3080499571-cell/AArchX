@@ -603,6 +603,44 @@ jobs:
           echo "CACHE OK"
           echo "OBJC CLASS OK"
 
+  binit-check:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang, lld, duckdb
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update || true
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends clang lld python3-pip || true
+          python3 -m pip install --quiet --break-system-packages duckdb || pip3 install --quiet duckdb || true
+
+      - name: Download the BiNit dataset
+        run: |
+          mkdir -p /tmp/binit
+          for f in instructions test_cases test_results; do
+            curl -fsSL --retry 5 -C - --max-time 300 -o /tmp/binit/$f.parquet "https://binit.wazab.in/data/$f.parquet" || \
+            curl -fsSL --retry 5 -C - --max-time 300 -o /tmp/binit/$f.parquet "https://binit.wazab.in/data/$f.parquet"
+          done
+          ls -la /tmp/binit
+
+      - name: Build the translator and run the BiNit single-instruction differential
+        run: |
+          set -e
+          OUT="$PWD/binit-build"; mkdir -p "$OUT/obj"
+          FLAGS="-target aarch64-linux-gnu -march=armv8.1-a -fPIC -O2 -Iinclude"
+          SRCS=$(sed -n 's/^SRCS="\([^"]*\)"$/\1/p' scripts/build-android.sh | head -1)
+          for f in $SRCS; do clang $FLAGS -c "src/$f.c" -o "$OUT/obj/$f.o"; done
+          python3 tools/macho2elf.py src/leaf.s "$OUT/leaf.s"
+          clang $FLAGS -c "$OUT/leaf.s" -o "$OUT/obj/leaf.o"
+          python3 tools/macho2elf.py src/abicall.s "$OUT/abicall.s"
+          clang $FLAGS -c "$OUT/abicall.s" -o "$OUT/obj/abicall.o"
+          clang -target aarch64-linux-gnu -march=armv8.1-a -O2 -Iinclude tests/binit/binit_harness.c "$OUT/obj"/*.o -o "$OUT/binit_harness" -lm -lpthread
+          python3 tests/binit/export.py /tmp/binit "$OUT/cases.txt" 0
+          "$OUT/binit_harness" "$OUT/cases.txt" 0 | tee "$OUT/binit_out.txt" | tail -8
+          grep -q "FAIL 0" "$OUT/binit_out.txt"
+          echo "BINIT OK"
+
   coremark-bench:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
