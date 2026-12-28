@@ -1109,18 +1109,61 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             ret_ok(cpu, 0);
             break;
         }
-        case 92: {             /* fcntl(fd, cmd, arg) */
+        case 92: {             /* fcntl(fd, cmd, arg) -- Darwin's cmd numbers and struct flock differ */
+            int fd = (int)(int64_t)a[0];
             int cmd = (int)a[1];
             long r;
-            if (cmd == 3) {    /* F_GETFL = 3 on Darwin (same value as Linux) */
-                r = syscall(SYS_fcntl, (int)(int64_t)a[0], F_GETFL, 0);
-            } else if (cmd == 4) {  /* F_SETFL = 4 */
-                r = syscall(SYS_fcntl, (int)(int64_t)a[0], F_SETFL, (int)a[2]);
-            } else if (cmd == 1) {  /* F_DUPFD = 0 in Darwin?  F_DUPFD is 0 */
-                r = syscall(SYS_fcntl, (int)(int64_t)a[0], F_DUPFD, (int)a[2]);
-            } else {
-                r = syscall(SYS_fcntl, (int)(int64_t)a[0], cmd, a[2]);
-            }
+            /* Darwin: F_DUPFD 0, F_GETFD 1, F_SETFD 2, F_GETFL 3, F_SETFL 4,
+               F_GETOWN 5, F_SETOWN 6, F_GETLK 7, F_SETLK 8, F_SETLKW 9,
+               F_DUPFD_CLOEXEC 67.  Linux: the first five agree, F_GETOWN 9 /
+               F_SETOWN 8 are swapped, F_GETLK 5 / F_SETLK 6 / F_SETLKW 7, and
+               F_DUPFD_CLOEXEC is 1030. */
+            if (cmd == 0)
+                r = syscall(SYS_fcntl, fd, F_DUPFD, (int)a[2]);
+            else if (cmd == 1)
+                r = syscall(SYS_fcntl, fd, F_GETFD, 0);
+            else if (cmd == 2)
+                r = syscall(SYS_fcntl, fd, F_SETFD, (int)a[2]);
+            else if (cmd == 3)
+                r = syscall(SYS_fcntl, fd, F_GETFL, 0);
+            else if (cmd == 4)
+                r = syscall(SYS_fcntl, fd, F_SETFL, (int)a[2]);
+            else if (cmd == 5)
+                r = syscall(SYS_fcntl, fd, F_GETOWN, 0);
+            else if (cmd == 6)
+                r = syscall(SYS_fcntl, fd, F_SETOWN, (int)a[2]);
+            else if (cmd == 7 || cmd == 8 || cmd == 9) {
+                /* struct flock, Darwin x86_64 (24 bytes): l_start(8) 0, l_len(8) 8,
+                   l_pid(4) 16, l_type(2) 20, l_whence(2) 22.  Linux aarch64 (32
+                   bytes): l_type(2) 0, l_whence(2) 2, l_start(8) 8, l_len(8) 16,
+                   l_pid(4) 24.  The lock type also differs: Darwin F_RDLCK 1,
+                   F_WRLCK 3, F_UNLCK 2; Linux F_RDLCK 0, F_WRLCK 1, F_UNLCK 2. */
+                struct flock fl;
+                memset(&fl, 0, sizeof fl);
+                uint64_t g = a[2];
+                int16_t dt = (int16_t)ocerz_ld(g + 20, 2);
+                int16_t dw = (int16_t)ocerz_ld(g + 22, 2);
+                fl.l_type = dt == 1 ? F_RDLCK : dt == 3 ? F_WRLCK : F_UNLCK;
+                fl.l_whence = dw;
+                fl.l_start = (off_t)ocerz_ld(g, 8);
+                fl.l_len = (off_t)ocerz_ld(g + 8, 8);
+                fl.l_pid = (pid_t)ocerz_ld(g + 16, 4);
+                int lcmd = cmd == 7 ? F_GETLK : cmd == 8 ? F_SETLK : F_SETLKW;
+                r = syscall(SYS_fcntl, fd, lcmd, &fl);
+                if (r >= 0 && cmd == 7) {
+                    ocerz_st(g, 8, (uint64_t)fl.l_start);
+                    ocerz_st(g + 8, 8, (uint64_t)fl.l_len);
+                    ocerz_st(g + 16, 4, (uint64_t)(uint32_t)fl.l_pid);
+                    int16_t t = fl.l_type == F_RDLCK ? 1 : fl.l_type == F_WRLCK ? 3 : 2;
+                    ocerz_st(g + 20, 2, (uint64_t)(uint16_t)t);
+                    ocerz_st(g + 22, 2, (uint64_t)(uint16_t)fl.l_whence);
+                }
+            } else if (cmd == 67)
+                r = syscall(SYS_fcntl, fd, F_DUPFD_CLOEXEC, (int)a[2]);
+            else if (cmd == 48 || cmd == 45)
+                r = 0;   /* F_NOCACHE / F_RDAHEAD: Darwin-only hints, accepted as a no-op */
+            else
+                r = syscall(SYS_fcntl, fd, cmd, a[2]);
             if (r < 0) { ret_err(cpu, errno); break; }
             ret_ok(cpu, (uint64_t)r);
             break;
