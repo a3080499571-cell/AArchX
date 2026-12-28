@@ -218,8 +218,18 @@ static void chained_walk_chain(const uint8_t *data, size_t size, uint32_t import
                                uint16_t pointer_format, uint64_t segment_offset, uint16_t page_size,
                                uint16_t page, uint16_t start, int *bound, int *unknown)
 {
-    if (pointer_format != 2 && pointer_format != 6)   /* DYLD_CHAINED_PTR_64 / _64_OFFSET */
+    if (pointer_format != 2 && pointer_format != 6) { /* DYLD_CHAINED_PTR_64 / _64_OFFSET */
+        /* x86_64 userland images only ever use 2 / 6 (Apple's fixup-chains.h:
+           1,7,9,10,12,13,14 are arm64e; 3,4,5 are 32-bit; 8,11 kernel caches).
+           An image with another format cannot be fixed up here: say so once. */
+        static int warned;
+        if (!warned) {
+            warned = 1;
+            fprintf(stderr, "ocerz: chained fixups: pointer_format %u is not an x86_64 user format (2/6); skipped\n",
+                    (unsigned)pointer_format);
+        }
         return;
+    }
     uint64_t off = segment_offset + (uint64_t)page * page_size + start;
     for (;;) {
         uint8_t *slot = (uint8_t *)ocerz_g2h(image_base + off);
