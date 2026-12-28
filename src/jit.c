@@ -20466,7 +20466,7 @@ static int ind_share_on(void)
  * Twenty thousand functions called through one pointer table: 2.46 times Rosetta's time before.
  * OCERZ_NO_IND_WIDE=1 goes back.
  */
-#define IND_WIDE_BITS 16
+#define IND_WIDE_BITS 18
 static int ind_wide_on(void)
 {
     static int on = -1;
@@ -20477,8 +20477,8 @@ static void emit_ind_wide_slot(A64Buf *b, int rd, int target, int call, const ui
 {
     emit_psc_col(b, JTT, target, call);
     a64_emit32(b, 0xca400000u | ((uint32_t)(target & 31) << 16) | (9u << 10) | ((uint32_t)(target & 31) << 5) | (uint32_t)JTU);
-    a64_ubfx(b, 1, JTU, JTU, 7, IND_WIDE_BITS - 5);
-    a64_orr_reg(b, 1, JTT, JTT, JTU, 5);
+    a64_ubfx(b, 1, JTU, JTU, 7, IND_WIDE_BITS - 6);
+    a64_orr_reg(b, 1, JTT, JTT, JTU, 6);
     a64_mov_imm64(b, rd, (uint64_t)(uintptr_t)table);
     a64_add_reg(b, 1, rd, rd, JTT, 4);
 }

@@ -663,3 +663,21 @@ jobs:
           if [ "$IT" -ge 300000 ]; then grep -q "Correct operation validated" bench6.txt; fi
           test -x "$OUT/libocerz.so"
           echo "COREMARK BENCH OK"
+          echo "=== IND_WIDE 16 vs 18 A/B (5 interleaved pairs) ==="
+          ROOT="$PWD"
+          cp "$OUT/libocerz.so" "$OUT/libocerz_w18.so"
+          rm -rf "$RUNNER_TEMP/t16" && cp -a "$ROOT" "$RUNNER_TEMP/t16"
+          cd "$RUNNER_TEMP/t16"
+          sed -i 's/#define IND_WIDE_BITS 18/#define IND_WIDE_BITS 16/; s/a64_ubfx(b, 1, JTU, JTU, 7, IND_WIDE_BITS - 6);/a64_ubfx(b, 1, JTU, JTU, 7, IND_WIDE_BITS - 5);/; s/a64_orr_reg(b, 1, JTT, JTT, JTU, 6);/a64_orr_reg(b, 1, JTT, JTT, JTU, 5);/' src/jit.c
+          mkdir -p "$OUT/obj16"
+          for f in $SRCS; do clang $FLAGS -c "src/$f.c" -o "$OUT/obj16/$f.o"; done
+          python3 tools/macho2elf.py src/leaf.s "$OUT/leaf16.s"
+          clang $FLAGS -c "$OUT/leaf16.s" -o "$OUT/obj16/leaf.o"
+          python3 tools/macho2elf.py src/abicall.s "$OUT/abicall16.s"
+          clang $FLAGS -c "$OUT/abicall16.s" -o "$OUT/obj16/abicall.o"
+          clang -target aarch64-linux-gnu -march=armv8.1-a -shared -fPIC -o "$OUT/libocerz_w16.so" "$OUT/obj16"/*.o -lm
+          for i in 1 2 3 4 5; do
+            "$ROOT/bench-out/macho/test_coremark" "$OUT/libocerz_w16.so" "$ROOT/bench-out/macho/x86_coremark" 2>/dev/null | grep "Iterations/Sec" | sed "s/^/wide16 /"
+            "$ROOT/bench-out/macho/test_coremark" "$OUT/libocerz_w18.so" "$ROOT/bench-out/macho/x86_coremark" 2>/dev/null | grep "Iterations/Sec" | sed "s/^/wide18 /"
+          done
+          echo "WIDE AB DONE"
