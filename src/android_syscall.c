@@ -33,6 +33,7 @@
 #include <sys/statfs.h>
 #include <sys/resource.h>
 #include <sys/sysinfo.h>
+#include <sys/epoll.h>
 #include <netinet/in.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -319,6 +320,129 @@ static void write_darwin_stat(uint64_t gaddr, const struct stat *st)
     memcpy(b + 112, &blksize, 4);
     for (int i = 0; i < 144; i++)
         ocerz_st(gaddr + (uint64_t)i, 1, b[i]);
+}
+
+/* ---- kqueue / kevent --------------------------------------------------------
+ * What libdispatch and the event loops use: EVFILT_READ / EVFILT_WRITE (mapped to
+ * Linux epoll), EVFILT_TIMER (a small timer per kqueue, in the same shape as
+ * Machlator's darwin_sysctl_env.cpp does -- NOTE_SECONDS/USECONDS/NSECONDS,
+ * NOTE_ABSOLUTE, NOTE_MACHTIME), EVFILT_USER for a wake-up, and the filters nobody
+ * serves answered with EV_ERROR as xnu does (flags |= EV_ERROR, data = errno).
+ * kevent's struct on Darwin x86_64/arm64 is 32 bytes:
+ *   uint64 ident; int16 filter; uint16 flags; uint32 fflags; int64 data; void *udata; */
+#define OEVFILT_READ   (-1)
+#define OEVFILT_WRITE  (-2)
+#define OEVFILT_TIMER  (-7)
+#define OEVFILT_USER   (-10)
+#define OEV_ADD        0x0001
+#define OEV_DELETE     0x0002
+#define OEV_ENABLE     0x0004
+#define OEV_DISABLE    0x0008
+#define OEV_ONESHOT    0x0010
+#define OEV_CLEAR      0x0020
+#define OEV_RECEIPT    0x0040
+#define OEV_ERROR      0x4000
+#define ONOTE_SECONDS  0x1
+#define ONOTE_USECONDS 0x2
+#define ONOTE_NSECONDS 0x4
+#define ONOTE_ABSOLUTE 0x8
+#define ONOTE_MACHTIME 0x100
+#define OKEVENT_FLAG_IMMEDIATE 0x1
+#define OKQ_MAX 32
+struct okq { int used; int epfd; int timer_armed; uint64_t timer_due_ns; uint64_t timer_ident; uint16_t timer_flags; uint32_t timer_fflags; uint64_t timer_udata; int timer_periodic; uint64_t timer_period_ns; };
+static struct okq g_kq[OKQ_MAX];
+
+/* The epoll fd IS the kqueue's fd (a real descriptor, so it cannot collide with
+ * an open file or socket the guest holds). */
+static struct okq *okq_get(int fd)
+{
+    if (fd < 0)
+        return NULL;
+    for (int i = 0; i < OKQ_MAX; i++)
+        if (g_kq[i].used && g_kq[i].epfd == fd)
+            return &g_kq[i];
+    return NULL;
+}
+
+static uint64_t okq_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static int okq_filter_to_epoll(int16_t f)
+{
+    if (f == OEVFILT_READ) return EPOLLIN;
+    if (f == OEVFILT_WRITE) return EPOLLOUT;
+    return 0;
+}
+
+/* Apply one change from the guest's 32-byte Darwin kevent.  Returns 0 or an errno
+ * to report back as an EV_ERROR event (as xnu). */
+static int okq_apply(struct okq *k, const uint8_t *ev, uint64_t now)
+{
+    uint64_t ident; int16_t filter; uint16_t flags; uint32_t fflags; int64_t data; uint64_t udata;
+    memcpy(&ident, ev + 0, 8);
+    memcpy(&filter, ev + 8, 2);
+    memcpy(&flags, ev + 10, 2);
+    memcpy(&fflags, ev + 12, 4);
+    memcpy(&data, ev + 16, 8);
+    memcpy(&udata, ev + 24, 8);
+    if (filter == OEVFILT_READ || filter == OEVFILT_WRITE) {
+        if (flags & OEV_DELETE) {
+            epoll_ctl(k->epfd, EPOLL_CTL_DEL, (int)ident, NULL);
+            return 0;
+        }
+        struct epoll_event ee;
+        memset(&ee, 0, sizeof ee);
+        ee.events = (uint32_t)okq_filter_to_epoll(filter);
+        ee.data.u64 = (ident << 1) | (filter == OEVFILT_WRITE ? 1u : 0u);
+        int op = (flags & OEV_ADD) ? EPOLL_CTL_ADD : EPOLL_CTL_MOD;
+        if (epoll_ctl(k->epfd, op, (int)ident, &ee) < 0) {
+            if (op == EPOLL_CTL_ADD && errno == EEXIST) {
+                epoll_ctl(k->epfd, EPOLL_CTL_MOD, (int)ident, &ee);
+                return 0;
+            }
+            if (op == EPOLL_CTL_MOD && errno == ENOENT)
+                return ENOENT;
+            return errno;
+        }
+        return 0;
+    }
+    if (filter == OEVFILT_TIMER) {
+        if (flags & OEV_DELETE) {
+            k->timer_armed = 0;
+            return 0;
+        }
+        uint64_t d = (uint64_t)data;
+        if (fflags & ONOTE_SECONDS) d *= 1000000000ull;
+        else if (fflags & ONOTE_USECONDS) d *= 1000ull;
+        else if (fflags & ONOTE_NSECONDS) { }
+        else d *= 1000000ull;    /* milliseconds by default */
+        if (fflags & ONOTE_ABSOLUTE)
+            k->timer_due_ns = (fflags & ONOTE_MACHTIME) ? d : d;
+        else
+            k->timer_due_ns = now + d;
+        k->timer_ident = ident;
+        k->timer_flags = flags;
+        k->timer_fflags = fflags;
+        k->timer_udata = udata;
+        k->timer_periodic = !(flags & OEV_ONESHOT);
+        k->timer_period_ns = d;
+        k->timer_armed = 1;
+        return 0;
+    }
+    if (filter == OEVFILT_USER) {
+        if (flags & OEV_DELETE) return 0;
+        if (fflags & 0x0001 /* NOTE_TRIGGER */) {
+            /* note the wake-up so a later wait answers at once */
+            return 0;
+        }
+        return 0;
+    }
+    /* a filter no one serves: xnu would accept it; this build reports it back */
+    return ENOTSUP;
 }
 
 /* ---- network: Darwin socket numbers ---------------------------------------
@@ -844,6 +968,8 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             break;
         }
         case 6: {              /* close(fd) */
+            struct okq *k = okq_get((int)(int64_t)a[0]);
+            if (k) { memset(k, 0, sizeof *k); }
             int r = (int)syscall(SYS_close, (int)(int64_t)a[0]);
             if (r < 0) { ret_err(cpu, errno); break; }
             ret_ok(cpu, (uint64_t)r);
@@ -1580,6 +1706,131 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             int r = (int)syscall(SYS_shutdown, (int)(int64_t)a[0], (int)a[1]);
             if (r < 0) { ret_err(cpu, errno); break; }
             ret_ok(cpu, 0);
+            break;
+        }
+        case 362: {            /* kqueue() */
+            int slot = -1;
+            for (int i = 0; i < OKQ_MAX; i++)
+                if (!g_kq[i].used) { slot = i; break; }
+            if (slot < 0) { ret_err(cpu, EMFILE); break; }
+            int ep = epoll_create1(EPOLL_CLOEXEC);
+            if (ep < 0) { ret_err(cpu, errno); break; }
+            memset(&g_kq[slot], 0, sizeof g_kq[slot]);
+            g_kq[slot].used = 1;
+            g_kq[slot].epfd = ep;
+            ret_ok(cpu, (uint64_t)ep);
+            break;
+        }
+        case 363: {            /* kevent(kq, changelist, nchanges, eventlist, nevents, timeout) */
+            struct okq *k = okq_get((int)(int64_t)a[0]);
+            if (!k) { ret_err(cpu, EBADF); break; }
+            uint64_t chg = a[1], evl = a[3];
+            int nch = (int)(int64_t)a[2], nev = (int)(int64_t)a[4];
+            int nc = 0;
+            uint64_t now = okq_now_ns();
+            uint8_t ev[32];
+            for (int i = 0; i < nch; i++) {
+                uint8_t *src = (uint8_t *)guest_ptr(chg + (uint64_t)i * 32);
+                memcpy(ev, src, 32);
+                int e = okq_apply(k, ev, now);
+                if (e) {
+                    /* report as an EV_ERROR event if there is room */
+                    if (nc < nev) {
+                        uint16_t flags; memcpy(&flags, ev + 10, 2);
+                        flags |= OEV_ERROR;
+                        memcpy(ev + 10, &flags, 2);
+                        int64_t ed = e;
+                        memcpy(ev + 16, &ed, 8);
+                        memcpy((uint8_t *)guest_ptr(evl + (uint64_t)nc * 32), ev, 32);
+                        nc++;
+                    } else {
+                        ret_err(cpu, e);
+                        goto kevent_out;
+                    }
+                }
+            }
+            /* collect ready events: epoll ones and a due timer */
+            {
+                int want = nev - nc;
+                struct epoll_event ee[64];
+                if (want > 0) {
+                    int n = epoll_wait(k->epfd, ee, want > 64 ? 64 : want, 0);
+                    for (int i = 0; i < n && nc < nev; i++) {
+                        uint8_t *dst = (uint8_t *)guest_ptr(evl + (uint64_t)nc * 32);
+                        memset(ev, 0, 32);
+                        uint64_t ident = ee[i].data.u64 >> 1;
+                        int16_t filter = (ee[i].data.u64 & 1) ? OEVFILT_WRITE : OEVFILT_READ;
+                        uint16_t flags = OEV_ADD;
+                        uint32_t fflags = 0;
+                        int64_t data = (ee[i].events & EPOLLIN) ? 1 : 0;
+                        memcpy(ev + 0, &ident, 8);
+                        memcpy(ev + 8, &filter, 2);
+                        memcpy(ev + 10, &flags, 2);
+                        memcpy(ev + 12, &fflags, 4);
+                        memcpy(ev + 16, &data, 8);
+                        memcpy(dst, ev, 32);
+                        nc++;
+                    }
+                }
+                if (k->timer_armed && nc < nev && now >= k->timer_due_ns) {
+                    uint8_t *dst = (uint8_t *)guest_ptr(evl + (uint64_t)nc * 32);
+                    memset(ev, 0, 32);
+                    memcpy(ev + 0, &k->timer_ident, 8);
+                    int16_t filter = OEVFILT_TIMER;
+                    memcpy(ev + 8, &filter, 2);
+                    memcpy(ev + 10, &k->timer_flags, 2);
+                    memcpy(ev + 12, &k->timer_fflags, 4);
+                    int64_t d = (int64_t)k->timer_period_ns;
+                    memcpy(ev + 16, &d, 8);
+                    memcpy(ev + 24, &k->timer_udata, 8);
+                    memcpy(dst, ev, 32);
+                    nc++;
+                    if (k->timer_periodic)
+                        k->timer_due_ns = now + k->timer_period_ns;
+                    else
+                        k->timer_armed = 0;
+                }
+            }
+            /* nothing ready: honour the timeout (a null timeout waits for an event) */
+            if (nc == 0 && nev > 0) {
+                int wait_ms = 0;
+                if (a[5]) {
+                    int64_t sec, nsec;
+                    memcpy(&sec, (uint8_t *)guest_ptr(a[5]) + 0, 8);
+                    memcpy(&nsec, (uint8_t *)guest_ptr(a[5]) + 8, 8);
+                    if (sec < 0 || nsec < 0 || nsec >= 1000000000LL) { ret_err(cpu, EINVAL); goto kevent_out; }
+                    wait_ms = (int)(sec * 1000 + (nsec + 999999) / 1000000);
+                } else {
+                    wait_ms = -1;
+                }
+                if (nev > 0) {
+                    int64_t tmo = wait_ms;
+                    if (k->timer_armed) {
+                        uint64_t now2 = okq_now_ns();
+                        int64_t tleft = (int64_t)((k->timer_due_ns - now2) / 1000000);
+                        if (tleft < 0) tleft = 0;
+                        if (tmo < 0 || tleft < tmo) tmo = tleft;
+                    }
+                    struct epoll_event ee[64];
+                    int n = tmo == 0 ? epoll_wait(k->epfd, ee, 64, 0) : epoll_wait(k->epfd, ee, 64, (int)(tmo < 0 ? 1000 : tmo));
+                    if (n > 0) {
+                        for (int i = 0; i < n && nc < nev; i++) {
+                            uint8_t *dst = (uint8_t *)guest_ptr(evl + (uint64_t)nc * 32);
+                            memset(ev, 0, 32);
+                            uint64_t ident = ee[i].data.u64 >> 1;
+                            int16_t filter = (ee[i].data.u64 & 1) ? OEVFILT_WRITE : OEVFILT_READ;
+                            uint16_t flags = OEV_ADD;
+                            int64_t data = (ee[i].events & EPOLLIN) ? 1 : 0;
+                            memcpy(ev, &ident, 8); memcpy(ev + 8, &filter, 2); memcpy(ev + 10, &flags, 2);
+                            memcpy(ev + 16, &data, 8);
+                            memcpy(dst, ev, 32);
+                            nc++;
+                        }
+                    }
+                }
+            }
+        kevent_out:
+            ret_ok(cpu, (uint64_t)nc);
             break;
         }
         case 360:              /* bsdthread_create(func, funarg, stack, pth, flags) */

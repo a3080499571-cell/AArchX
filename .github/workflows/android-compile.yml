@@ -347,6 +347,10 @@ jobs:
           "$OUT/test_machtrap" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_machtrap" | tee machtrap.txt
           grep -q "exit 0" machtrap.txt
           echo "MACHTRAP OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_kqueue" tests/android/test_kqueue.c -ldl
+          "$OUT/test_kqueue" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_kqueue" | tee kqueue.txt
+          grep -q "exit 0" kqueue.txt
+          echo "KQUEUE OK"
           for t in sigsusp:7 sigwait:31 pthkill:9 pthkill3:9; do
             n=${t%%:*}; want=${t##*:}
             clang -target aarch64-linux-gnu -O2 -o "$OUT/test_$n" "tests/android/test_$n.c" -ldl
