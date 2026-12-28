@@ -144,6 +144,7 @@ jobs:
             tests/android/data/x86_objc_class
             tests/android/data/x86_objc_fpret
             tests/android/data/x86_objc_load
+            tests/android/data/x86_commpage
             tests/android/data/x86_ld
             tests/android/data/x86_objc_super
             tests/android/data/x86_objc_stret
@@ -301,6 +302,10 @@ jobs:
           "$OUT/test_initfunc" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_init" | tee initfunc.txt
           grep -q "exit 42" initfunc.txt
           echo "INITFUNC OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_commpage" tests/android/test_commpage.c -ldl
+          "$OUT/test_commpage" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_commpage" | tee commpage.txt
+          grep -q "exit " commpage.txt
+          echo "COMMPAGE OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_mmapfile" tests/android/test_mmapfile.c -ldl
           "$OUT/test_mmapfile" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_mmapfile" | tee mmapfile.txt
           grep -q "exit 65" mmapfile.txt

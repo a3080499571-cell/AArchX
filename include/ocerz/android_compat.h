@@ -170,11 +170,57 @@ static inline int sysctl(const int *name, unsigned namelen, void *oldp, size_t *
 static inline int minherit(void *addr, size_t len, int inherit)
 { (void)addr; (void)len; (void)inherit; return 0; }
 
-/* ---- sysctlbyname ------------------------------------------------------- */
+/* ---- sysctlbyname ------------------------------------------------------- *
+ * mem.c fills the commpage's CPU count, memory size and boot time from these
+ * names; a stub answering -1 left those zero, so a program that sized itself
+ * from the commpage (a thread pool, a cache) saw 0 CPUs.  The four names mem.c
+ * asks for are answered from Linux's own sources; anything else is -1. */
 static inline int sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
                                void *newp, size_t newlen)
 {
-    (void)name; (void)oldp; (void)oldlenp; (void)newp; (void)newlen;
+    (void)newp; (void)newlen;
+    if (!name || !oldlenp)
+        return -1;
+    if (strcmp(name, "hw.logicalcpu_max") == 0 || strcmp(name, "hw.activecpu") == 0 ||
+        strcmp(name, "hw.physicalcpu_max") == 0) {
+        long n = sysconf(_SC_NPROCESSORS_ONLN);
+        if (n <= 0)
+            return -1;
+        if (!oldp) { *oldlenp = sizeof(int); return 0; }
+        if (*oldlenp < sizeof(int)) { *oldlenp = sizeof(int); return -1; }
+        int v = (int)n;
+        memcpy(oldp, &v, sizeof v);
+        *oldlenp = sizeof v;
+        return 0;
+    }
+    if (strcmp(name, "hw.memsize") == 0) {
+        long p = sysconf(_SC_PHYS_PAGES), ps = sysconf(_SC_PAGESIZE);
+        if (p <= 0 || ps <= 0)
+            return -1;
+        uint64_t v = (uint64_t)p * (uint64_t)ps;
+        if (!oldp) { *oldlenp = sizeof v; return 0; }
+        if (*oldlenp < sizeof v) { *oldlenp = sizeof v; return -1; }
+        memcpy(oldp, &v, sizeof v);
+        *oldlenp = sizeof v;
+        return 0;
+    }
+    if (strcmp(name, "kern.boottime") == 0) {
+        struct timespec up;
+        if (clock_gettime(CLOCK_BOOTTIME, &up) != 0)
+            return -1;
+        struct timeval now;
+        if (gettimeofday(&now, NULL) != 0)
+            return -1;
+        struct timeval bt;
+        bt.tv_sec = now.tv_sec - up.tv_sec;
+        bt.tv_usec = now.tv_usec - up.tv_nsec / 1000;
+        if (bt.tv_usec < 0) { bt.tv_sec--; bt.tv_usec += 1000000; }
+        if (!oldp) { *oldlenp = sizeof bt; return 0; }
+        if (*oldlenp < sizeof bt) { *oldlenp = sizeof bt; return -1; }
+        memcpy(oldp, &bt, sizeof bt);
+        *oldlenp = sizeof bt;
+        return 0;
+    }
     return -1;
 }
 

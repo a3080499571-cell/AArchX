@@ -255,6 +255,11 @@ int ocerz_android_run(const char *path, int argc, char **argv, char **envp)
     }
     g_vm.jit_enabled = 1;
     g_vm_ready = 1;
+    /* the x86 commpage at 0x7fffffe00000: the macOS build initialises it in
+       dyld.c, which Android does not compile; a program that reads it
+       (mach_absolute_time, gettimeofday's fast path, the CPU and memory words)
+       would fault on an unmapped address without this. */
+    ocerz_commpage_init();
 
     if (ocerz_load_image(path, &g_vm.image) != OCERZ_OK)
         return -3;

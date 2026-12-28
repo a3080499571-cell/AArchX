@@ -268,7 +268,23 @@ void ocerz_commpage_init(void)
 {
     if (ocerz_commpage)
         return;
+#if !defined(__APPLE__)
+    /* On macOS the commpage is mapped at 0x7fffffe00000 by the kernel, so a
+     * guest load from that address lands on it; Linux has nothing there, and a
+     * block whose address guard takes the fast path (the low-shadow window's
+     * wine_guard) does not rewrite the address, so the load faults.  Map the
+     * template at that host address (MAP_FIXED_NOREPLACE, so a busy address is
+     * left alone and the calloc fallback below keeps the g2h path working). */
+    void *fixed = mmap((void *)OCERZ_COMMPAGE_LO, 0x4000, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    uint8_t *cp;
+    if (fixed == (void *)OCERZ_COMMPAGE_LO)
+        cp = (uint8_t *)fixed;
+    else
+        cp = (uint8_t *)calloc(1, 0x4000);
+#else
     uint8_t *cp = (uint8_t *)calloc(1, 0x4000);
+#endif
     if (!cp)
         return;
     static const uint8_t tmpl[0x70] = {
