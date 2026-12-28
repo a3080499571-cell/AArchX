@@ -653,16 +653,23 @@ jobs:
           IT="${{ github.event.inputs.bench_it }}"
           IT=${IT:-1000}
           bash tests/bench/coremark/bench_local.sh "$IT" "$OUT/libocerz.so" | tail -30 || true
-          echo "=== toggle A/B: indirect dispatch / layout / tiers (3 interleaved rounds) ==="
-          M="$PWD/bench-out/macho"
-          run() { name="$1"; shift; echo "=== $name ==="; env "$@" "$M/test_coremark" "$OUT/libocerz.so" "$M/x86_coremark" 2>/dev/null | grep -E "Iterations/Sec|crcstate|Total time" || true; }
-          for i in 1 2 3; do
-            run base X=1
-            run TIER_OFF OCERZ_TIER=0
-            run NO_IND_WIDE OCERZ_NO_IND_WIDE=1
-            run NO_IND_SHARE OCERZ_NO_IND_SHARE=1
-            run NO_PSC OCERZ_NO_PSC=1
-            run NO_IND_TREG OCERZ_NO_IND_TREG=1
-            run SPLIT_ONLY OCERZ_TIER=0 OCERZ_SPLIT=1
+          echo "=== xbench toggle A/B: base / OCERZ_TIER=2 (stress) / OCERZ_TIER=0+OCERZ_SPLIT=1 ==="
+          gcc -O2 tests/bench/run_guest.c -o "$OUT/run_guest" -ldl
+          XB="$PWD/tests/guest/benchbin/xbench"
+          xrun() {
+            local mode="$1" t0 t1 o
+            t0=$(date +%s%N)
+            case "$mode" in
+              base)   o=$(env X=1 "$OUT/run_guest" "$OUT/libocerz.so" "$XB" $K 2>/dev/null | tail -1);;
+              tier2)  o=$(env OCERZ_TIER=2 "$OUT/run_guest" "$OUT/libocerz.so" "$XB" $K 2>/dev/null | tail -1);;
+              split)  o=$(env OCERZ_TIER=0 OCERZ_SPLIT=1 "$OUT/run_guest" "$OUT/libocerz.so" "$XB" $K 2>/dev/null | tail -1);;
+            esac
+            t1=$(date +%s%N)
+            echo "$mode=$(( (t1-t0)/1000000 ))ms:$o"
+          }
+          for rep in 1 2; do
+            for K in "icall 50000000" "jtab 50000000" "brmiss 50000000" "leafcall 115176611" "qsort 143" "vm 500000" "hash 69779" "idiv 250000000" "fpsse 110048531" "chase 107695501" "mixed 312576"; do
+              echo "XB rep=$rep K=$K $(xrun base) $(xrun tier2) $(xrun split)"
+            done
           done
-          echo "AB TOGGLES DONE"
+          echo "XBENCH DONE"
