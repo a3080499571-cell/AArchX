@@ -26,6 +26,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/select.h>
@@ -35,6 +36,7 @@
 #include <sys/sysinfo.h>
 #include <sys/epoll.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -150,6 +152,80 @@ static void shared_map_remove(uint64_t g, uint64_t len)
             return;
         }
     }
+}
+
+/* Darwin socket option numbers are not Linux's: SOL_SOCKET is 0xffff and its
+ * SO_* values differ (SO_REUSEADDR 4 vs 2, SO_SNDBUF 0x1001 vs 7, ...), as do
+ * IP_*, IPv6_* and TCP_* (TCP_KEEPALIVE 0x10 vs Linux TCP_KEEPIDLE 4,
+ * TCP_KEEPINTVL 0x101 vs 5, TCP_KEEPCNT 0x102 vs 6).  The guest's raw
+ * setsockopt(105)/getsockopt(118) pass Darwin's numbers, so map them the way
+ * Machlator's darwin_sockopt_to_host does (runtime/frameworks/darwin_compat_shims.cpp).
+ * Returns 1 and fills llevel/lopt when the option is one Linux has, 0 for a
+ * Darwin-only one.  SOL_SOCKET and IPPROTO_TCP etc. share their numbers. */
+static int darwin_sockopt_to_linux(int level, int name, int *llevel, int *lopt)
+{
+    *llevel = level;
+    *lopt = name;
+    if (level == 0xffff) {                  /* SOL_SOCKET */
+        *llevel = SOL_SOCKET;
+        switch (name) {
+        case 0x0001: *lopt = SO_DEBUG; return 1;
+        case 0x0004: *lopt = SO_REUSEADDR; return 1;
+        case 0x0008: *lopt = SO_KEEPALIVE; return 1;
+        case 0x0010: *lopt = SO_DONTROUTE; return 1;
+        case 0x0020: *lopt = SO_BROADCAST; return 1;
+        case 0x0080: *lopt = SO_LINGER; return 1;
+        case 0x0100: *lopt = SO_OOBINLINE; return 1;
+        case 0x0200: *lopt = SO_REUSEPORT; return 1;
+        case 0x1001: *lopt = SO_SNDBUF; return 1;
+        case 0x1002: *lopt = SO_RCVBUF; return 1;
+        case 0x1003: *lopt = SO_SNDLOWAT; return 1;
+        case 0x1004: *lopt = SO_RCVLOWAT; return 1;
+        case 0x1005: *lopt = SO_SNDTIMEO; return 1;
+        case 0x1006: *lopt = SO_RCVTIMEO; return 1;
+        case 0x1007: *lopt = SO_ERROR; return 1;
+        case 0x1008: *lopt = SO_TYPE; return 1;
+        default: return 0;                  /* SO_NOSIGPIPE 0x1022, SO_NREAD 0x1020, ... */
+        }
+    }
+    if (level == IPPROTO_TCP) {
+        switch (name) {
+        case 0x01: *lopt = TCP_NODELAY; return 1;
+        case 0x02: *lopt = TCP_MAXSEG; return 1;
+        case 0x10: *lopt = TCP_KEEPIDLE; return 1;      /* TCP_KEEPALIVE */
+        case 0x101: *lopt = TCP_KEEPINTVL; return 1;
+        case 0x102: *lopt = TCP_KEEPCNT; return 1;
+#ifdef TCP_NOTSENT_LOWAT
+        case 0x201: *lopt = TCP_NOTSENT_LOWAT; return 1;
+#endif
+        default: return 0;
+        }
+    }
+    if (level == IPPROTO_IP) {
+        switch (name) {
+        case 3: *lopt = IP_TOS; return 1;
+        case 4: *lopt = IP_TTL; return 1;
+        case 9: *lopt = IP_MULTICAST_IF; return 1;
+        case 10: *lopt = IP_MULTICAST_TTL; return 1;
+        case 11: *lopt = IP_MULTICAST_LOOP; return 1;
+        case 12: *lopt = IP_ADD_MEMBERSHIP; return 1;
+        case 13: *lopt = IP_DROP_MEMBERSHIP; return 1;
+        default: return 0;
+        }
+    }
+    if (level == IPPROTO_IPV6) {
+        switch (name) {
+        case 4: *lopt = IPV6_UNICAST_HOPS; return 1;
+        case 9: *lopt = IPV6_MULTICAST_IF; return 1;
+        case 10: *lopt = IPV6_MULTICAST_HOPS; return 1;
+        case 11: *lopt = IPV6_MULTICAST_LOOP; return 1;
+        case 12: *lopt = IPV6_JOIN_GROUP; return 1;
+        case 13: *lopt = IPV6_LEAVE_GROUP; return 1;
+        case 27: *lopt = IPV6_V6ONLY; return 1;
+        default: return 0;
+        }
+    }
+    return 1;
 }
 
 static int guest_mmap(OcerzVM *vm, OcerzCPU *cpu, const uint64_t a[6], uint64_t *out)
@@ -1685,18 +1761,52 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             break;
         }
         case 105: {            /* setsockopt(fd, level, opt, val, len) */
-            int level = (int)a[1], opt = (int)a[2];
-            if (level == 0xffff /* SOL_SOCKET (Darwin) */) level = SOL_SOCKET;
-            int r = (int)syscall(SYS_setsockopt, (int)(int64_t)a[0], level, opt, guest_ptr(a[3]), (socklen_t)a[4]);
+            int llevel, lopt;
+            int known = darwin_sockopt_to_linux((int)a[1], (int)a[2], &llevel, &lopt);
+            if (!known) {
+                /* a Darwin-only option (SO_NOSIGPIPE, SO_NREAD, ...): ignored, as
+                   Machlator's shim does; a program that sets it expects success */
+                ret_ok(cpu, 0);
+                break;
+            }
+            /* SO_SNDTIMEO/SO_RCVTIMEO: Darwin's struct timeval is {int64 tv_sec;
+               int32 tv_usec; 4 pad}; Linux reads a 64-bit tv_usec, so the padding
+               (whatever the stack held) would become its high half */
+            if (llevel == SOL_SOCKET && (lopt == SO_SNDTIMEO || lopt == SO_RCVTIMEO) &&
+                a[3] && a[4] >= 12) {
+                struct timeval tv;
+                memset(&tv, 0, sizeof tv);
+                tv.tv_sec = (time_t)ocerz_ld(a[3], 8);
+                tv.tv_usec = (suseconds_t)ocerz_ld(a[3] + 8, 4);
+                int r = (int)syscall(SYS_setsockopt, (int)(int64_t)a[0], llevel, lopt, &tv,
+                                     (socklen_t)sizeof tv);
+                if (r < 0) { ret_err(cpu, errno); break; }
+                ret_ok(cpu, 0);
+                break;
+            }
+            int r = (int)syscall(SYS_setsockopt, (int)(int64_t)a[0], llevel, lopt, guest_ptr(a[3]), (socklen_t)a[4]);
             if (r < 0) { ret_err(cpu, errno); break; }
             ret_ok(cpu, 0);
             break;
         }
         case 118: {            /* getsockopt(fd, level, opt, val, lenp) */
-            int level = (int)a[1], opt = (int)a[2];
-            if (level == 0xffff) level = SOL_SOCKET;
+            int llevel, lopt;
+            int known = darwin_sockopt_to_linux((int)a[1], (int)a[2], &llevel, &lopt);
+            if (!known) {
+                /* SO_NREAD (0x1020): the bytes readable, as FIONREAD gives them */
+                if ((int)a[1] == 0xffff && (int)a[2] == 0x1020 && a[3] && a[4] && ocerz_ld(a[4], 4) >= 4) {
+                    int n = 0;
+                    if (ioctl((int)(int64_t)a[0], FIONREAD, &n) < 0) { ret_err(cpu, errno); break; }
+                    ocerz_st(a[3], 4, (uint64_t)(uint32_t)n);
+                    ocerz_st(a[4], 4, 4);
+                    ret_ok(cpu, 0);
+                    break;
+                }
+                ret_err(cpu, ENOPROTOOPT);
+                break;
+            }
             socklen_t sl = (socklen_t)ocerz_ld(a[4], 4);
-            int r = (int)syscall(SYS_getsockopt, (int)(int64_t)a[0], level, opt, guest_ptr(a[3]), &sl);
+            int r = (int)syscall(SYS_getsockopt, (int)(int64_t)a[0], llevel, lopt, guest_ptr(a[3]), &sl);
             if (r < 0) { ret_err(cpu, errno); break; }
             ocerz_st(a[4], 4, (uint64_t)sl);
             ret_ok(cpu, 0);
