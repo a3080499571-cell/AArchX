@@ -663,3 +663,9 @@ jobs:
           if [ "$IT" -ge 300000 ]; then grep -q "Correct operation validated" bench6.txt; fi
           test -x "$OUT/libocerz.so"
           echo "COREMARK BENCH OK"
+          echo "=== AArchX RET_FLAGS_DEAD A/B (5 interleaved pairs) ==="
+          for i in 1 2 3 4 5; do
+            "$PWD/bench-out/macho/test_coremark" "$OUT/libocerz.so" "$PWD/bench-out/macho/x86_coremark" 2>/dev/null | grep "Iterations/Sec" | sed "s/^/base    /"
+            OCERZ_RET_FLAGS_DEAD=1 "$PWD/bench-out/macho/test_coremark" "$OUT/libocerz.so" "$PWD/bench-out/macho/x86_coremark" 2>/dev/null | grep "Iterations/Sec" | sed "s/^/retdead /"
+          done
+          echo "RET_FLAGS_DEAD A/B DONE"
