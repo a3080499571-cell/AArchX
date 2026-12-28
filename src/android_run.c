@@ -313,6 +313,53 @@ int ocerz_android_run(const char *path, int argc, char **argv, char **envp)
         if (ni > 0)
             fprintf(stderr, "ocerz: C++ static initializers run: %d\n", ni);
     }
+    if (!g_vm.image.entry_is_unixthread) {
+        /* LC_MAIN: the entry is main(argc, argv, envp, apple, progvars), which
+           dyld calls with those in rdi/rsi/rdx/rcx/r8 and a return address that
+           exits with main's result.  ocerz_setup_stack built the kernel/dyld
+           frame on the stack:
+             [mh_gaddr, argc, argv[0..argc-1], NULL, envp[0..envc-1], NULL,
+              apple_gaddr, NULL]
+           Read argc/argv/envp/apple from it, put an exit stub as the return
+           address, set the registers and run.  Without this a real macOS
+           executable entered at main saw garbage in rdi/rsi and its return went
+           nowhere; only a test _start that ignores registers worked before.
+           This is what macOS's dyld.c does (build_frame's margs[4] + exit_stub). */
+        uint64_t base = g_vm.cpu.gpr[OCERZ_RSP];
+        uint64_t g_argc = ocerz_ld(base + 8, 8);
+        uint64_t argv_arr = base + 16;
+        uint64_t envp_arr = argv_arr + (g_argc + 1) * 8;
+        uint64_t envc = 0;
+        while (ocerz_ld(envp_arr + envc * 8, 8))
+            envc++;
+        uint64_t apple_arr = envp_arr + (envc + 1) * 8;
+        /* exit stub: mov edi,eax; mov eax,0x2000001; syscall; hlt */
+        static const uint8_t exit_stub[] = { 0x89, 0xc7, 0xb8, 0x01, 0x00, 0x00, 0x02, 0x0f, 0x05, 0xf4 };
+        uint64_t stub = ocerz_map_anywhere(0x1000, PROT_READ | PROT_WRITE);
+        if (stub) {
+            memcpy(ocerz_g2h(stub), exit_stub, sizeof exit_stub);
+            /* program_vars { mh, &argc, &argv, &envp, &apple } and the words
+               those pointers address, just below the frame setup_stack built */
+            uint64_t cells = base - 128;
+            uint64_t pv = base - 64;
+            ocerz_st(cells + 0, 4, g_argc);
+            ocerz_st(cells + 8, 8, argv_arr);
+            ocerz_st(cells + 16, 8, envp_arr);
+            ocerz_st(cells + 24, 8, apple_arr);
+            ocerz_st(pv + 0, 8, g_vm.image.mh_gaddr);
+            ocerz_st(pv + 8, 8, cells + 0);
+            ocerz_st(pv + 16, 8, cells + 8);
+            ocerz_st(pv + 24, 8, cells + 16);
+            ocerz_st(pv + 32, 8, cells + 24);
+            ocerz_st(base - 8, 8, stub);
+            g_vm.cpu.gpr[OCERZ_RDI] = g_argc;
+            g_vm.cpu.gpr[OCERZ_RSI] = argv_arr;
+            g_vm.cpu.gpr[OCERZ_RDX] = envp_arr;
+            g_vm.cpu.gpr[OCERZ_RCX] = apple_arr;
+            g_vm.cpu.gpr[OCERZ_R8] = pv;
+            g_vm.cpu.gpr[OCERZ_RSP] = base - 8;
+        }
+    }
     g_vm.cpu.rip = g_vm.image.entry;
     return ocerz_vm_run(&g_vm);
 }

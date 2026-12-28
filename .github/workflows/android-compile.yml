@@ -307,6 +307,10 @@ jobs:
           "$OUT/test_initfunc" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_init" | tee initfunc.txt
           grep -q "exit 42" initfunc.txt
           echo "INITFUNC OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_lcmain" tests/android/test_lcmain.c -ldl
+          "$OUT/test_lcmain" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_lcmain" | tee lcmain.txt
+          grep -q "exit 42" lcmain.txt
+          echo "LCMAIN OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_commpage" tests/android/test_commpage.c -ldl
           "$OUT/test_commpage" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_commpage" | tee commpage.txt
           grep -q "exit " commpage.txt
