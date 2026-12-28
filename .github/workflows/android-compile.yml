@@ -155,6 +155,35 @@ jobs:
             out/test_exc
             out/test_multi_run
             out/test_arg6
+            out/test_commpage
+            out/test_dylib_chain
+            out/test_initfunc
+            out/test_kevent64
+            out/test_kqueue
+            out/test_lcmain
+            out/test_ld
+            out/test_machtrap
+            out/test_mmapwr
+            out/test_objc_cat
+            out/test_objc_fpret
+            out/test_objc_load
+            out/test_objc_superstret
+            out/test_rpath
+            out/test_syscalls10
+            out/test_syscalls11
+            out/test_syscalls12
+            out/test_syscalls13
+            out/test_syscalls14
+            out/test_syscalls15
+            out/test_syscalls2
+            out/test_syscalls3
+            out/test_syscalls4
+            out/test_syscalls5
+            out/test_syscalls6
+            out/test_syscalls7
+            out/test_syscalls8
+            out/test_syscalls9
+            out/test_sysctl2
             tests/android/data/x86_add3
             tests/android/data/x86_hello
             tests/android/data/x86_thr
