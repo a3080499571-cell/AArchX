@@ -30,6 +30,10 @@
 #include <string.h>
 #include <unistd.h>
 
+int ocerz_android_bind_imports(const char *path, int *unknown_out);
+int ocerz_android_objc_register_classes(const char *path, uint64_t slide);
+int ocerz_android_objc_fix_selrefs(const char *path, uint64_t slide);
+
 #define ANDROID_DYLIB_MAX 32
 #define ANDROID_DYLIB_SYM_MAX 65536
 
@@ -286,6 +290,19 @@ int ocerz_android_load_dylibs(const char *main_path)
         d->lo = img.vmaddr_lo;
         d->hi = img.vmaddr_hi;
         add_exports(path, img.load_base);
+        /* the dylib's own Objective-C content: its __objc_selrefs words are
+           guest pointers and have to become the host's interned selectors, its
+           classes get registered like the main image's, and the imports it
+           has (msgSend, libSystem) are bound to the bridge. */
+        {
+            int nunk = 0;
+            int nb = ocerz_android_bind_imports(path, &nunk);
+            (void)nb; (void)nunk;
+            int nc = ocerz_android_objc_register_classes(path, img.slide);
+            int ns = ocerz_android_objc_fix_selrefs(path, img.slide);
+            if (nc > 0 || ns > 0)
+                fprintf(stderr, "ocerz: dylib %s objc: %d classes, %d selrefs\n", path, nc, ns);
+        }
         loaded++;
         fprintf(stderr, "ocerz: dylib %s -> base=%#llx exports=%d\n", path,
                 (unsigned long long)img.load_base, g_syms_n);
