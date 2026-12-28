@@ -2027,6 +2027,70 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             ret_ok(cpu, (uint64_t)nc);
             break;
         }
+        case 28:               /* sendmsg(fd, msg, flags) */
+        case 27: {             /* recvmsg(fd, msg, flags) -- Darwin's msghdr layout */
+            /* Darwin x86_64 struct msghdr (48 bytes): msg_name(8) 0,
+               msg_namelen(4) 8, pad 12, msg_iov(8) 16, msg_iovlen(4) 24, pad 28,
+               msg_control(8) 32, msg_controllen(4) 40, msg_flags(4) 44.
+               Linux aarch64 (56 bytes): msg_name 0, namelen 8, pad 12,
+               msg_iov 16, msg_iovlen(size_t) 24, msg_control 32,
+               msg_controllen(size_t) 40, msg_flags 48.  struct iovec is the
+               same 16 bytes on both ({base, len}), so only the base pointers
+               need the guest-to-host view. */
+            int is_recv = num == 27;
+            uint64_t gm = a[1];
+            if (!gm || !ocerz_addr_readable(gm + 48)) { ret_err(cpu, EFAULT); break; }
+            uint64_t gname = ocerz_ld(gm, 8);
+            uint32_t gnamelen = (uint32_t)ocerz_ld(gm + 8, 4);
+            uint64_t giov = ocerz_ld(gm + 16, 8);
+            uint32_t giovlen = (uint32_t)ocerz_ld(gm + 24, 4);
+            uint64_t gctl = ocerz_ld(gm + 32, 8);
+            uint32_t gctllen = (uint32_t)ocerz_ld(gm + 40, 4);
+            struct iovec siov[16];
+            struct iovec *iovp = siov;
+            if (giovlen > 16) {
+                iovp = (struct iovec *)malloc(sizeof(struct iovec) * giovlen);
+                if (!iovp) { ret_err(cpu, ENOMEM); break; }
+            }
+            for (uint32_t i = 0; i < giovlen; i++) {
+                uint64_t e = giov + (uint64_t)i * 16;
+                uint64_t base = ocerz_ld(e, 8);
+                uint64_t len = ocerz_ld(e + 8, 8);
+                iovp[i].iov_base = base ? guest_ptr(base) : NULL;
+                iovp[i].iov_len = (size_t)len;
+            }
+            struct sockaddr_storage ss;
+            socklen_t sl = 0;
+            struct sockaddr *sa = NULL;
+            if (gname && gnamelen) {
+                int e = sockaddr_to_host(gname, (int)gnamelen, &ss, &sl);
+                if (e) { if (iovp != siov) free(iovp); ret_err(cpu, e); break; }
+                sa = (struct sockaddr *)&ss;
+            }
+            struct msghdr hm;
+            memset(&hm, 0, sizeof hm);
+            hm.msg_name = sa;
+            hm.msg_namelen = sa ? sl : 0;
+            hm.msg_iov = iovp;
+            hm.msg_iovlen = giovlen;
+            hm.msg_control = (gctl && gctllen) ? guest_ptr(gctl) : NULL;
+            hm.msg_controllen = gctl ? gctllen : 0;
+            long r = syscall(is_recv ? SYS_recvmsg : SYS_sendmsg, (int)(int64_t)a[0], &hm, (int)a[2]);
+            int e = errno;
+            if (r >= 0 && is_recv) {
+                if (gname && sa) {
+                    sockaddr_to_guest(gname, (int)gnamelen, sa, hm.msg_namelen);
+                    ocerz_st(gm + 8, 4, (uint64_t)hm.msg_namelen);
+                }
+                ocerz_st(gm + 44, 4, (uint64_t)(uint32_t)hm.msg_flags);
+                if (gctl)
+                    ocerz_st(gm + 40, 4, (uint64_t)(uint32_t)hm.msg_controllen);
+            }
+            if (iovp != siov) free(iovp);
+            if (r < 0) { ret_err(cpu, e); break; }
+            ret_ok(cpu, (uint64_t)r);
+            break;
+        }
         case 360:              /* bsdthread_create(func, funarg, stack, pth, flags) */
             return android_bsdthread_create(vm, cpu, a);
         case 366:              /* bsdthread_register(pthread_start, ...) */
