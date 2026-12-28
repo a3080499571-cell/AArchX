@@ -2027,6 +2027,30 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             ret_ok(cpu, (uint64_t)nc);
             break;
         }
+        case 34: {             /* chflags(path, flags): Darwin's BSD file flags
+                                   (UF_*, SF_*) have no Linux meaning; accept when
+                                   the path exists so a "clear flags" call works */
+            const char *p = (const char *)guest_ptr(a[0]);
+            if (!p || access(p, F_OK) != 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 35: {             /* fchflags(fd, flags) */
+            if (fcntl((int)(int64_t)a[0], F_GETFL) < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
+        case 36:               /* sync() */
+            sync();
+            ret_ok(cpu, 0);
+            break;
+        case 131: {            /* flock(fd, op) -- LOCK_SH/EX/NB/UN are the same
+                                   numbers on Darwin and Linux */
+            int r = (int)syscall(SYS_flock, (int)(int64_t)a[0], (int)a[1]);
+            if (r < 0) { ret_err(cpu, errno); break; }
+            ret_ok(cpu, 0);
+            break;
+        }
         case 120:              /* readv(fd, iov, iovcnt) */
         case 121: {            /* writev(fd, iov, iovcnt) -- struct iovec is the
                                    same 16 bytes ({void *base; size_t len}) on
