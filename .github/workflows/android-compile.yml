@@ -647,6 +647,11 @@ jobs:
           python3 tests/binit/export.py /tmp/binit "$OUT/cases.txt" --all --shard "$k/$n"
           "$OUT/binit_harness" "$OUT/cases.txt" 0 | tee "$OUT/binit_out.txt" | tail -8
           grep -q "FAIL 0" "$OUT/binit_out.txt"
+          # 64-bit single-instruction interp-vs-JIT differential on the same rows
+          clang -target aarch64-linux-gnu -march=armv8.1-a -O2 -Iinclude tests/diff64.c "$OUT/obj"/*.o -o "$OUT/diff64" -lm -lpthread
+          "$OUT/diff64" "$OUT/cases.txt" | tee "$OUT/diff64_out.txt" | tail -3
+          grep -q "DIFF 0" "$OUT/diff64_out.txt"
+          echo "DIFF64 SHARD $k/$n OK"
           echo "BINIT SHARD $k/$n OK"
 
   bintests-check:

@@ -15,7 +15,7 @@ import sys, subprocess, re, os
 PREFIX_MNEM = {
     'lock', 'rep', 'repz', 'repnz', 'repne', 'data16', 'data32', 'bnd', 'notrack',
     'addr32', 'rex', 'rex.w', 'rex.wb', 'rex.r', 'rex.rx', 'rex.rxb', 'rex.x',
-    'rex.xb', 'rex.b', 'xacquire', 'xrelease', 'cs', 'ds', 'es', 'fs', 'gs', 'ss',
+    'rex.xb', 'rex.b', 'rex64', 'rex64x', 'xacquire', 'xrelease', 'cs', 'ds', 'es', 'fs', 'gs', 'ss',
 }
 
 LINE = re.compile(r'\s*([0-9a-f]+):\s+((?:[0-9a-f]{2}\s)+)\s*(.*)$')
@@ -44,7 +44,11 @@ def main():
             if '<unknown>' in mnem:
                 pend = None
                 continue
-            if word in PREFIX_MNEM and len(bs) <= 2:
+            # a standalone prefix line: the mnemonic is just the prefix token
+            # (no following instruction on the line).  REX+lock shows up as
+            # e.g. "47 f0   lock" -- more than one byte, so test the token
+            # count, not the byte length.
+            if word in PREFIX_MNEM and len(mnem.split()) == 1:
                 if pend is None:
                     pend = [addr, bs]
                 else:
