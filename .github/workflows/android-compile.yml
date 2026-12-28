@@ -264,6 +264,10 @@ jobs:
           grep -q "saw 'hi'" ptr2.txt
           echo "PTR OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_dylib_run" tests/android/test_dylib_run.c -ldl
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_dylib_chain" tests/android/test_dylib_chain.c -ldl
+          "$OUT/test_dylib_chain" "$OUT/libocerz.so" "$PWD/tests/android/data/chaintest/main_chain" | tee dylib_chain.txt
+          grep -q "exit 131" dylib_chain.txt
+          echo "DYLIB CHAIN OK"
           "$OUT/test_dylib_run" "$OUT/libocerz.so" "$PWD/tests/android/data/dytest/main_dylib" | tee dylib.txt
           grep -q "exit 42" dylib.txt
           echo "DYLIB OK"

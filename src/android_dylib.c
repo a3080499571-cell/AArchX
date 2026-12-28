@@ -30,7 +30,7 @@
 #include <string.h>
 #include <unistd.h>
 
-int ocerz_android_bind_imports(const char *path, int *unknown_out);
+int ocerz_android_bind_imports_at(const char *path, uint64_t slide, int *unknown_out);
 int ocerz_android_objc_register_classes(const char *path, uint64_t slide);
 int ocerz_android_objc_fix_selrefs(const char *path, uint64_t slide);
 
@@ -271,6 +271,8 @@ static void scan_rpaths(const char *path, const char *image_dir)
 /* Resolve an install name (e.g. "@rpath/libfoo.dylib", "@loader_path/x.dylib",
    "/usr/lib/libexe.dylib") to a path on disk, relative to the main image's
    directory `dir`.  Returns 0 when the library is not bundled. */
+static char g_exe_dir[1024];   /* the main image's directory (for @executable_path) */
+
 static int resolve_dylib(const char *dir, const char *install, char *out, size_t cap)
 {
     if (!install || !*install)
@@ -300,7 +302,8 @@ static int resolve_dylib(const char *dir, const char *install, char *out, size_t
     if (!strncmp(install, "@loader_path/", 13) || !strncmp(install, "@executable_path/", 17)) {
         const char *rest = strchr(install, '/');
         if (rest) {
-            snprintf(out, cap, "%s%s", dir, rest);
+            const char *base_dir = !strncmp(install, "@executable_path/", 17) ? g_exe_dir : dir;
+            snprintf(out, cap, "%s%s", base_dir, rest);
             if (file_exists(out))
                 return 1;
         }
@@ -313,37 +316,80 @@ static int resolve_dylib(const char *dir, const char *install, char *out, size_t
     return 0;
 }
 
-/* Load the dylibs the image at `main_path` names, and index their exports.
-   Returns the number of dylibs loaded (0 when the image names none / none found). */
-int ocerz_android_load_dylibs(const char *main_path)
+static int dylib_already(const char *path)
 {
-    if (!main_path || g_dylibs_n >= ANDROID_DYLIB_MAX)
-        return 0;
-    char dir[1024];
-    snprintf(dir, sizeof dir, "%s", main_path);
-    char *slash = strrchr(dir, '/');
-    if (slash) *slash = '\0'; else snprintf(dir, sizeof dir, ".");
+    for (int k = 0; k < g_dylibs_n; k++)
+        if (strcmp(g_dylibs[k].path, path) == 0)
+            return 1;
+    return 0;
+}
 
-    int fd = open(main_path, O_RDONLY);
+static void load_dylib_deps(const char *self_path, const char *self_dir, int depth, int *loaded);
+
+/* Load one dylib (unless already loaded): its exports index first, then its own
+   dependencies (depth first, so an import of this dylib can bind to a symbol a
+   dependency defines), then its imports and Objective-C content. */
+static int load_one_dylib(const char *path, int depth, int *loaded)
+{
+    if (g_dylibs_n >= ANDROID_DYLIB_MAX || dylib_already(path))
+        return 0;
+    OcerzImage img;
+    memset(&img, 0, sizeof img);
+    if (ocerz_load_dylib(path, &img) != OCERZ_OK) {
+        fprintf(stderr, "ocerz: dylib %s failed to load\n", path);
+        return 0;
+    }
+    struct android_dylib *d = &g_dylibs[g_dylibs_n++];
+    snprintf(d->path, sizeof d->path, "%s", path);
+    d->load_base = img.load_base;
+    d->lo = img.vmaddr_lo;
+    d->hi = img.vmaddr_hi;
+    add_exports(path, img.load_base);
+    char ddir[1024];
+    snprintf(ddir, sizeof ddir, "%s", path);
+    char *ds = strrchr(ddir, '/');
+    if (ds) *ds = '\0'; else snprintf(ddir, sizeof ddir, ".");
+    scan_rpaths(path, ddir);
+    if (depth < 16)
+        load_dylib_deps(path, ddir, depth + 1, loaded);
+    /* bind this dylib's imports now that every dependency's exports are indexed,
+       and register its Objective-C classes / selectors with the host runtime */
+    {
+        int nunk = 0;
+        int nb = ocerz_android_bind_imports_at(path, img.slide, &nunk);
+        (void)nb; (void)nunk;
+        int nc = ocerz_android_objc_register_classes(path, img.slide);
+        int ns = ocerz_android_objc_fix_selrefs(path, img.slide);
+        if (nc > 0 || ns > 0)
+            fprintf(stderr, "ocerz: dylib %s objc: %d classes, %d selrefs\n", path, nc, ns);
+    }
+    (*loaded)++;
+    fprintf(stderr, "ocerz: dylib %s -> base=%#llx exports=%d\n", path,
+            (unsigned long long)img.load_base, g_syms_n);
+    return 1;
+}
+
+/* Read the LC_LOAD_DYLIB-family commands of the image at `self_path` and load
+   each dependency (recursively).  `self_dir` is the directory of that image;
+   @loader_path in a dependency name is relative to it. */
+static void load_dylib_deps(const char *self_path, const char *self_dir, int depth, int *loaded)
+{
+    int fd = open(self_path, O_RDONLY);
     if (fd < 0)
-        return 0;
+        return;
     struct mach_header_64 mh;
-    if (read(fd, &mh, sizeof mh) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu ||
-        mh.filetype != 0x2 /* MH_EXECUTE */) {
+    if (read(fd, &mh, sizeof mh) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu) {
         close(fd);
-        return 0;
+        return;
     }
     uint8_t *cmds = (uint8_t *)malloc(mh.sizeofcmds);
-    if (!cmds) { close(fd); return 0; }
+    if (!cmds) { close(fd); return; }
     if (pread(fd, cmds, mh.sizeofcmds, (off_t)sizeof mh) != (ssize_t)mh.sizeofcmds) {
-        free(cmds); close(fd); return 0;
+        free(cmds); close(fd); return;
     }
     close(fd);
-    scan_rpaths(main_path, dir);
-
-    int loaded = 0;
     uint32_t at = 0;
-    for (uint32_t i = 0; i < mh.ncmds && g_dylibs_n < ANDROID_DYLIB_MAX; i++) {
+    for (uint32_t i = 0; i < mh.ncmds; i++) {
         if (at + 8 > mh.sizeofcmds) break;
         int cmd = read_u32(cmds + at);
         int cs = read_u32(cmds + at + 4);
@@ -355,52 +401,39 @@ int ocerz_android_load_dylibs(const char *main_path)
         }
         uint32_t name_off = (uint32_t)read_u32(cmds + at + 8);
         const char *install = (const char *)(cmds + at + name_off);
-        char path[1024];
         at += (uint32_t)cs;
-        if (!resolve_dylib(dir, install, path, sizeof path))
+        char path[1024];
+        if (!resolve_dylib(self_dir, install, path, sizeof path))
             continue;
-        int dup = 0;
-        for (int k = 0; k < g_dylibs_n; k++)
-            if (strcmp(g_dylibs[k].path, path) == 0) { dup = 1; break; }
-        if (dup)
-            continue;
-        OcerzImage img;
-        memset(&img, 0, sizeof img);
-        if (ocerz_load_dylib(path, &img) != OCERZ_OK) {
-            fprintf(stderr, "ocerz: dylib %s failed to load\n", path);
-            continue;
-        }
-        struct android_dylib *d = &g_dylibs[g_dylibs_n++];
-        snprintf(d->path, sizeof d->path, "%s", path);
-        d->load_base = img.load_base;
-        d->lo = img.vmaddr_lo;
-        d->hi = img.vmaddr_hi;
-        add_exports(path, img.load_base);
-        {
-            char ddir[1024];
-            snprintf(ddir, sizeof ddir, "%s", path);
-            char *ds = strrchr(ddir, '/');
-            if (ds) *ds = '\0'; else snprintf(ddir, sizeof ddir, ".");
-            scan_rpaths(path, ddir);
-        }
-        /* the dylib's own Objective-C content: its __objc_selrefs words are
-           guest pointers and have to become the host's interned selectors, its
-           classes get registered like the main image's, and the imports it
-           has (msgSend, libSystem) are bound to the bridge. */
-        {
-            int nunk = 0;
-            int nb = ocerz_android_bind_imports(path, &nunk);
-            (void)nb; (void)nunk;
-            int nc = ocerz_android_objc_register_classes(path, img.slide);
-            int ns = ocerz_android_objc_fix_selrefs(path, img.slide);
-            if (nc > 0 || ns > 0)
-                fprintf(stderr, "ocerz: dylib %s objc: %d classes, %d selrefs\n", path, nc, ns);
-        }
-        loaded++;
-        fprintf(stderr, "ocerz: dylib %s -> base=%#llx exports=%d\n", path,
-                (unsigned long long)img.load_base, g_syms_n);
+        load_one_dylib(path, depth, loaded);
     }
     free(cmds);
+}
+
+/* Load the dylibs the image at `main_path` names (and their dependencies), and
+   index their exports.  Returns the number of dylibs loaded. */
+int ocerz_android_load_dylibs(const char *main_path)
+{
+    if (!main_path || g_dylibs_n >= ANDROID_DYLIB_MAX)
+        return 0;
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s", main_path);
+    char *slash = strrchr(dir, '/');
+    if (slash) *slash = '\0'; else snprintf(dir, sizeof dir, ".");
+    snprintf(g_exe_dir, sizeof g_exe_dir, "%s", dir);
+    int fd = open(main_path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    struct mach_header_64 mh;
+    if (read(fd, &mh, sizeof mh) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu ||
+        mh.filetype != 0x2 /* MH_EXECUTE */) {
+        close(fd);
+        return 0;
+    }
+    close(fd);
+    scan_rpaths(main_path, dir);
+    int loaded = 0;
+    load_dylib_deps(main_path, dir, 0, &loaded);
     fprintf(stderr, "ocerz: %d dylibs loaded, %d exports indexed\n", g_dylibs_n, g_syms_n);
     return loaded;
 }

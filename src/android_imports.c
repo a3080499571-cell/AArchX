@@ -514,7 +514,7 @@ int ocerz_android_tlv_register(const OcerzImage *img)
     return n;
 }
 
-int ocerz_android_bind_imports(const char *path, int *unknown_out)
+int ocerz_android_bind_imports_at(const char *path, uint64_t add_slide, int *unknown_out)
 {
     /* A new image rebinds from the first stub slot: the page is rewritten (the
        entry numbers differ per image), so old translations of it are dropped. */
@@ -583,8 +583,8 @@ int ocerz_android_bind_imports(const char *path, int *unknown_out)
                 if ((strncmp(s.sectname, "__objc_data", sizeof s.sectname) == 0 ||
                      strncmp(s.sectname, "__const", sizeof s.sectname) == 0) &&
                     nobjc_data < (int)(sizeof objc_data / sizeof objc_data[0])) {
-                    objc_data[nobjc_data].start = s.addr;
-                    objc_data[nobjc_data].end = s.addr + s.size;
+                    objc_data[nobjc_data].start = s.addr + add_slide;
+                    objc_data[nobjc_data].end = s.addr + s.size + add_slide;
                     nobjc_data++;
                 }
                 uint32_t type = s.flags & 0xffu;
@@ -626,7 +626,7 @@ int ocerz_android_bind_imports(const char *path, int *unknown_out)
        indirect-symbol binding below would overwrite a __got slot before the
        chain walk could read its `next` field. */
     if (chained_off && chained_size)
-        apply_chained_fixups(path, slide, chained_off, chained_size, &bound, &unknown);
+        apply_chained_fixups(path, slide + add_slide, chained_off, chained_size, &bound, &unknown);
     if (!have_sym || !have_dsym || symt.nsyms == 0 || dsymt.nindirectsyms == 0 || nsecs == 0) {
         if (unknown_out)
             *unknown_out = unknown;
@@ -671,7 +671,7 @@ int ocerz_android_bind_imports(const char *path, int *unknown_out)
             const char *name = strs + n.n_strx;
             if (!name[0])
                 continue;
-            uint64_t slot = s->addr + (uint64_t)e * s->entry_size;
+            uint64_t slot = s->addr + (uint64_t)e * s->entry_size + add_slide;
 
             /* A bundled dylib's export wins over the Android bridge: the image was linked
            against that library, not against the runtime's shims. */
@@ -746,7 +746,7 @@ int ocerz_android_bind_imports(const char *path, int *unknown_out)
                             off += bind_uleb(&p, end);
                         } else if (op == 0x90u || op == 0xa0u || op == 0xb0u) {
                             if (seg >= 0 && seg < nseg && name) {
-                                uint64_t slot = seg_vmaddr[seg] + off;
+                                uint64_t slot = seg_vmaddr[seg] + off + add_slide;
                                 int in_objc_data = 0;
                                 for (int r = 0; r < nobjc_data; r++)
                                     if (slot >= objc_data[r].start && slot + 8 <= objc_data[r].end) {
@@ -785,7 +785,7 @@ int ocerz_android_bind_imports(const char *path, int *unknown_out)
                             uint64_t skip = bind_uleb(&p, end);
                             for (uint64_t k = 0; k < count && p <= end; k++) {
                                 if (seg >= 0 && seg < nseg && name) {
-                                    uint64_t slot = seg_vmaddr[seg] + off;
+                                    uint64_t slot = seg_vmaddr[seg] + off + add_slide;
                                     int in_objc_data = 0;
                                     for (int r = 0; r < nobjc_data; r++)
                                         if (slot >= objc_data[r].start && slot + 8 <= objc_data[r].end) {
@@ -828,4 +828,11 @@ int ocerz_android_bind_imports(const char *path, int *unknown_out)
     if (unknown_out)
         *unknown_out = unknown;
     return bound;
+}
+
+/* The main image is loaded at its own vmaddr (add_slide 0); a dylib loaded at a
+   picked region passes that region as its slide through the _at form. */
+int ocerz_android_bind_imports(const char *path, int *unknown_out)
+{
+    return ocerz_android_bind_imports_at(path, 0, unknown_out);
 }
