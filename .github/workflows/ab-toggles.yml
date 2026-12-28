@@ -1,0 +1,54 @@
+name: ab-toggles
+on:
+  workflow_dispatch:
+    inputs:
+      bench_it:
+        description: 'CoreMark iterations'
+        required: false
+        default: '300000'
+permissions:
+  contents: read
+jobs:
+  ab:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang, lld, gcc
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update || true
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends clang lld gcc || true
+          command -v ld64.lld || sudo ln -sf "$(command -v ld64.lld-18)" /usr/local/bin/ld64.lld || true
+      - name: Build translator and CoreMark guest
+        run: |
+          set -e
+          OUT="$PWD/bench-build"
+          mkdir -p "$OUT/obj"
+          FLAGS="-target aarch64-linux-gnu -march=armv8.1-a -fPIC -O2 -Iinclude"
+          SRCS=$(sed -n 's/^SRCS="\([^"]*\)"$/\1/p' scripts/build-android.sh | head -1)
+          for f in $SRCS; do clang $FLAGS -c "src/$f.c" -o "$OUT/obj/$f.o"; done
+          python3 tools/macho2elf.py src/leaf.s "$OUT/leaf.s"
+          clang $FLAGS -c "$OUT/leaf.s" -o "$OUT/obj/leaf.o"
+          python3 tools/macho2elf.py src/abicall.s "$OUT/abicall.s"
+          clang $FLAGS -c "$OUT/abicall.s" -o "$OUT/obj/abicall.o"
+          clang -target aarch64-linux-gnu -march=armv8.1-a -shared -fPIC -o "$OUT/libocerz.so" "$OUT/obj"/*.o -lm
+          IT="${{ github.event.inputs.bench_it }}"
+          IT=${IT:-300000}
+          bash tests/bench/coremark/bench_local.sh "$IT" "$OUT/libocerz.so" > bench_local.txt 2>&1 || true
+          tail -25 bench_local.txt
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+      - name: Toggle A/B (indirect dispatch / layout / tiers)
+        run: |
+          set -e
+          M="$PWD/bench-out/macho"
+          run() { name="$1"; shift; echo "=== $name ==="; env "$@" "$M/test_coremark" "$OUT/libocerz.so" "$M/x86_coremark" 2>/dev/null | grep -E "Iterations/Sec|crcstate|Total time" || true; }
+          for i in 1 2 3; do
+            run base X=1
+            run TIER_OFF OCERZ_TIER=0
+            run NO_IND_WIDE OCERZ_NO_IND_WIDE=1
+            run NO_IND_SHARE OCERZ_NO_IND_SHARE=1
+            run NO_PSC OCERZ_NO_PSC=1
+            run NO_IND_TREG OCERZ_NO_IND_TREG=1
+            run SPLIT_ONLY OCERZ_TIER=0 OCERZ_SPLIT=1
+          done
+          echo "AB TOGGLES DONE"
