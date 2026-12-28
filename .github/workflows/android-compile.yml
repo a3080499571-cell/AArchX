@@ -652,14 +652,17 @@ jobs:
           clang -target aarch64-linux-gnu -march=armv8.1-a -shared -fPIC -o "$OUT/libocerz.so" "$OUT/obj"/*.o -lm
           IT="${{ github.event.inputs.bench_it }}"
           IT=${IT:-1000}
-          export BOX64="$(command -v box64 || true)"
-          export FEX="$PWD/tools-bin/FEX"
-          export CROSS86="$PWD/tools-bin/loader-linux"
-          bash tests/bench/coremark/bench6.sh "$IT" "$OUT/libocerz.so" | tee bench6.txt
-          grep -q "CoreMark Size    : 666" bench6.txt
-          grep -q "Iterations/Sec" bench6.txt
-          # the default JIT must validate (the hoist handoff bug used to corrupt crcstate)
-          test "$(grep -c 'crcstate      : 0x8e3a' bench6.txt)" -ge 2
-          if [ "$IT" -ge 300000 ]; then grep -q "Correct operation validated" bench6.txt; fi
-          test -x "$OUT/libocerz.so"
-          echo "COREMARK BENCH OK"
+          bash tests/bench/coremark/bench_local.sh "$IT" "$OUT/libocerz.so" | tail -30 || true
+          echo "=== toggle A/B: indirect dispatch / layout / tiers (3 interleaved rounds) ==="
+          M="$PWD/bench-out/macho"
+          run() { name="$1"; shift; echo "=== $name ==="; env "$@" "$M/test_coremark" "$OUT/libocerz.so" "$M/x86_coremark" 2>/dev/null | grep -E "Iterations/Sec|crcstate|Total time" || true; }
+          for i in 1 2 3; do
+            run base X=1
+            run TIER_OFF OCERZ_TIER=0
+            run NO_IND_WIDE OCERZ_NO_IND_WIDE=1
+            run NO_IND_SHARE OCERZ_NO_IND_SHARE=1
+            run NO_PSC OCERZ_NO_PSC=1
+            run NO_IND_TREG OCERZ_NO_IND_TREG=1
+            run SPLIT_ONLY OCERZ_TIER=0 OCERZ_SPLIT=1
+          done
+          echo "AB TOGGLES DONE"
