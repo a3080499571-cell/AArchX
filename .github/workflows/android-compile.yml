@@ -620,6 +620,12 @@ jobs:
           sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends clang lld python3-pip || true
           python3 -m pip install --quiet --break-system-packages duckdb || pip3 install --quiet duckdb || true
 
+      - name: Cache the BiNit dataset (3.9 MB parquet)
+        uses: actions/cache@v4
+        with:
+          path: /tmp/binit
+          key: binit-parquet-20261229
+
       - name: Download the BiNit dataset
         run: |
           mkdir -p /tmp/binit
@@ -699,14 +705,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Cache Focaccia source and the pip cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/focaccia-main
+            /root/.cache/pip
+          key: focaccia-main-pip-20261229
+
       - name: Install clang, python3, miasm, focaccia
         run: |
           sudo apt-get -o Acquire::Retries=5 update || true
           sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends clang python3-pip || true
           python3 -m pip install --quiet --break-system-packages miasm || pip3 install --quiet miasm || true
-          curl -fsSL --retry 3 --max-time 180 -o /tmp/focaccia.tar.gz \
-            https://codeload.github.com/TUM-DSE/focaccia/tar.gz/refs/heads/main
-          tar xzf /tmp/focaccia.tar.gz -C /tmp
+          if [ ! -d /tmp/focaccia-main/src/focaccia ]; then
+            curl -fsSL --retry 3 --max-time 180 -o /tmp/focaccia.tar.gz \
+              https://codeload.github.com/TUM-DSE/focaccia/tar.gz/refs/heads/main
+            tar xzf /tmp/focaccia.tar.gz -C /tmp
+          fi
 
       - name: Build the translator objects and run the Focaccia symbolic check
         run: |
