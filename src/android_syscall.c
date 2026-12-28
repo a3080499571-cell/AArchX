@@ -1360,10 +1360,12 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             break;
         }
         case 157:              /* statfs(path, buf) */
-        case 158: {            /* fstatfs(fd, buf) -- Darwin 64-bit struct statfs: 2160 bytes */
+        case 345:              /* statfs64(path, buf) -- the 10.4-era name of the same call */
+        case 158:              /* fstatfs(fd, buf) */
+        case 346: {            /* fstatfs64(fd, buf) -- Darwin 64-bit struct statfs: 2160 bytes */
             struct statfs st;
-            int r = num == 157 ? statfs((const char *)guest_ptr(a[0]), &st)
-                               : fstatfs((int)(int64_t)a[0], &st);
+            int r = (num == 157 || num == 345) ? statfs((const char *)guest_ptr(a[0]), &st)
+                                               : fstatfs((int)(int64_t)a[0], &st);
             if (r < 0) { ret_err(cpu, errno); break; }
             uint8_t b[2160];
             memset(b, 0, sizeof b);
@@ -1510,17 +1512,20 @@ int ocerz_handle_syscall(struct OcerzVM *vm, OcerzCPU *cpu)
             break;
         }
         case 188:              /* stat(path, buf) */
-        case 190: {            /* lstat(path, buf)  -- aarch64 Linux has only newfstatat */
+        case 338:              /* stat64(path, buf) -- the 10.4-era name */
+        case 190:              /* lstat(path, buf) */
+        case 340: {            /* lstat64(path, buf) -- aarch64 Linux has only newfstatat */
             const char *path = (const char *)guest_ptr(a[0]);
             struct stat st;
             long r = syscall(SYS_newfstatat, AT_FDCWD, path, &st,
-                             num == 190 ? AT_SYMLINK_NOFOLLOW : 0);
+                             (num == 190 || num == 340) ? AT_SYMLINK_NOFOLLOW : 0);
             if (r < 0) { ret_err(cpu, errno); break; }
             write_darwin_stat(a[1], &st);
             ret_ok(cpu, 0);
             break;
         }
-        case 189: {            /* fstat(fd, buf) */
+        case 189:              /* fstat(fd, buf) */
+        case 339: {            /* fstat64(fd, buf) */
             struct stat st;
             int r = (int)syscall(SYS_fstat, (int)(int64_t)a[0], &st);
             if (r < 0) { ret_err(cpu, errno); break; }

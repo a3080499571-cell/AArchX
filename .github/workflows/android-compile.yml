@@ -391,6 +391,10 @@ jobs:
           "$OUT/test_syscalls14" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_syscalls14" | tee syscalls14.txt
           grep -q "exit 0" syscalls14.txt
           echo "SYSCALLS14 OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_syscalls15" tests/android/test_syscalls15.c -ldl
+          "$OUT/test_syscalls15" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_syscalls15" | tee syscalls15.txt
+          grep -q "exit 0" syscalls15.txt
+          echo "SYSCALLS15 OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_machtrap" tests/android/test_machtrap.c -ldl
           "$OUT/test_machtrap" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_machtrap" | tee machtrap.txt
           grep -q "exit 0" machtrap.txt
