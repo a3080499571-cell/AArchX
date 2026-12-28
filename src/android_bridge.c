@@ -413,6 +413,7 @@ static const int g_guest_arg_regs[6] = { OCERZ_RDI, OCERZ_RSI, OCERZ_RDX, OCERZ_
 #define ANDROID_EXC_UNEXPECTED 12
 #define ANDROID_EXC_TERMINATE  13
 #define ANDROID_EXC_SET_TERM   14
+#define ANDROID_EXC_RAISE      15   /* _Unwind_RaiseException: a foreign exception */
 static int android_exc_dispatch(int kind, OcerzCPU *cpu);
 
 /* Register (or upgrade) one exception entry by symbol name.  An entry that
@@ -530,7 +531,8 @@ int ocerz_android_exc_register(void)
     if (exc_register("___cxa_call_unexpected", ANDROID_EXC_UNEXPECTED) >= 0) n++;
     if (exc_register("___cxa_call_terminate", ANDROID_EXC_TERMINATE) >= 0) n++;
     if (exc_register("__ZSt9terminatev", ANDROID_EXC_TERMINATE) >= 0) n++;
-    if (exc_register("__ZSt14set_terminatePFvvE", ANDROID_EXC_SET_TERM) >= 0) n++;
+    if (exc_register("__ZSt13set_terminatePFvvE", ANDROID_EXC_SET_TERM) >= 0) n++;
+    if (exc_register("__Unwind_RaiseException", ANDROID_EXC_RAISE) >= 0) n++;
     if (exc_register("___cxa_pure_virtual", ANDROID_EXC_TERMINATE) >= 0) n++;
     return n;
 }
@@ -658,6 +660,8 @@ static struct exc_slot g_slots[EXC_MAX];
 static int g_slots_n;
 static struct exc_slot *g_current;   /* the exception being caught */
 static struct exc_slot *g_last;      /* the last one thrown (for _Unwind_Resume) */
+/* the guest's std::terminate handler (std::set_terminate); 0 = the default */
+static uint64_t g_terminate_handler;
 
 static struct exc_slot *slot_of_obj(void *obj)
 {
@@ -1331,7 +1335,10 @@ static int unwind_and_enter(OcerzCPU *cpu, struct exc_slot *s, const struct exc_
         if (s->is_objc)
             fprintf(stderr, "ocerz: exc: uncaught Objective-C exception %p at rip=%#llx\n",
                     s->objc_obj, (unsigned long long)start->rip);
-        else {
+        else if (!ti) {
+            fprintf(stderr, "ocerz: exc: uncaught foreign exception at rip=%#llx\n",
+                    (unsigned long long)start->rip);
+        } else {
             const char *n = tinfo_name(ti);
             fprintf(stderr, "ocerz: exc: uncaught C++ exception %s at rip=%#llx\n",
                     n ? n : "?", (unsigned long long)start->rip);
@@ -1455,6 +1462,34 @@ int ocerz_android_cxa_rethrow(OcerzCPU *cpu)
     return unwind_and_enter(cpu, s, &start, (uint64_t)(uintptr_t)s->obj);
 }
 
+/* _Unwind_RaiseException(exception): an exception raised outside __cxa_throw --
+   a foreign exception (its class is not C++'s).  Only catch(...) and cleanup
+   landing pads see it: exceptionType stays NULL so no typed catch matches (the
+   LSDA scan's `ti == 0` arm is the catch-all).  Returns 0 when a handler was
+   entered (the landing pad is on cpu->rip), -1 when no frame catches it (the
+   caller then gets _URC_END_OF_STACK, as libgcc says). */
+int ocerz_android_foreign_raise(OcerzCPU *cpu, void *ex)
+{
+    if (!ex || !ocerz_addr_readable((uint64_t)(uintptr_t)ex + 32))
+        return -1;
+    uint64_t cls = ocerz_ld((uint64_t)(uintptr_t)ex, 8);
+    void *obj = ocerz_android_cxa_allocate_exception(16);
+    if (!obj)
+        return -1;
+    struct exc_slot *s = slot_of_obj(obj);
+    s->obj = ex;                 /* what the landing pad gets as the exception */
+    s->is_objc = 0;
+    EXC_H(s->h)->exceptionType = NULL;     /* foreign: no typed catch matches */
+    EXC_H(s->h)->adjustedPtr = ex;
+    EXC_H(s->h)->unwindHeader.exception_class = cls;
+    s->selector = -1;
+    g_last = s;
+    struct exc_frame start;
+    if (!frame_of_caller(cpu, &start))
+        return -1;
+    return unwind_and_enter(cpu, s, &start, (uint64_t)(uintptr_t)ex);
+}
+
 /* ---- Objective-C --------------------------------------------------------- */
 
 int ocerz_android_objc_exception_throw(OcerzCPU *cpu, void *obj)
@@ -1575,13 +1610,36 @@ static int android_exc_dispatch(int kind, OcerzCPU *cpu)
         if (getenv("OCERZ_EXCLOG"))
             fprintf(stderr, "ocerz: exc: std::terminate called from rip=%#llx\n",
                     (unsigned long long)cpu->rip);
+        if (g_terminate_handler) {
+            /* the guest installed a handler with std::set_terminate: run it,
+               as libc++abi does, then the process ends (a handler that returns
+               is followed by abort).  If the handler exits the process itself,
+               honour that exit code. */
+            struct OcerzVM *vm = cpu->vm ? cpu->vm : ocerz_vm_process();
+            if (vm) {
+                ocerz_vm_call(vm, g_terminate_handler, NULL, 0, cpu->gpr[OCERZ_RSP]);
+                if (vm->exited)
+                    return OCERZ_STEP_EXIT;
+            }
+        }
         return OCERZ_STEP_FATAL;
-    case ANDROID_EXC_SET_TERM:
-        /* std::set_terminate: the guest's terminate handler is not run (an
-           image with a custom handler would otherwise skip it); answer 0 so
-           the caller keeps going with the default handler. */
-        cpu->gpr[OCERZ_RAX] = 0;
+    case ANDROID_EXC_SET_TERM: {
+        /* std::set_terminate(handler) returns the previous handler */
+        uint64_t prev = g_terminate_handler;
+        g_terminate_handler = a;
+        cpu->gpr[OCERZ_RAX] = prev;
         return OCERZ_STEP_OK;
+    }
+    case ANDROID_EXC_RAISE: {
+        /* _Unwind_RaiseException: foreign exceptions only; no catcher ->
+           _URC_END_OF_STACK (5) comes back to the caller */
+        int rc = ocerz_android_foreign_raise(cpu, (void *)(uintptr_t)a);
+        if (rc < 0) {
+            cpu->gpr[OCERZ_RAX] = 5;
+            return OCERZ_STEP_OK;
+        }
+        return OCERZ_STEP_REDIRECT;
+    }
     default:
         return OCERZ_EUNSUP;
     }
@@ -1600,4 +1658,5 @@ static void exc_reset_state(void)
     g_last = NULL;
     g_have_catcher = 0;
     g_unwinding = NULL;
+    g_terminate_handler = 0;
 }

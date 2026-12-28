@@ -74,6 +74,8 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_dylib_init tests/android/test_dylib_init.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_sig tests/android/test_objc_sig.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_forward tests/android/test_objc_forward.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_exc_term tests/android/test_exc_term.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_exc_foreign tests/android/test_exc_foreign.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_commpage tests/android/test_commpage.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_dylib_chain tests/android/test_dylib_chain.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_initfunc tests/android/test_initfunc.c -ldl
@@ -161,6 +163,8 @@ jobs:
             out/test_dylib_init
             out/test_objc_sig
             out/test_objc_forward
+            out/test_exc_term
+            out/test_exc_foreign
             out/test_commpage
             out/test_dylib_chain
             out/test_initfunc
@@ -232,6 +236,8 @@ jobs:
             tests/android/data/x86_exc5
             tests/android/data/x86_exc6
             tests/android/data/x86_exc_unexp
+            tests/android/data/x86_exc_term
+            tests/android/data/x86_exc_foreign
             tests/android/data/x86_arg6
             tests/android/data/loopbench
             tests/android/data/manyblocks
@@ -544,6 +550,14 @@ jobs:
           "$OUT/test_chained" "$OUT/libocerz.so" "$PWD/tests/android/data/chained/main_chained" | tee chained.txt
           grep -q "CHAINED OK" chained.txt
           echo "CHAINED OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_exc_term" tests/android/test_exc_term.c -ldl
+          "$OUT/test_exc_term" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_exc_term" | tee exc_term.txt
+          grep -q "exit 77" exc_term.txt
+          echo "EXC TERM OK"
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_exc_foreign" tests/android/test_exc_foreign.c -ldl
+          "$OUT/test_exc_foreign" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_exc_foreign" | tee exc_foreign.txt
+          grep -q "exit 42" exc_foreign.txt
+          echo "EXC FOREIGN OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_exc" tests/android/test_exc.c -ldl
           "$OUT/test_exc" "$OUT/libocerz.so" "$PWD/tests/android/data" | tee exc.txt
           grep -q "EXC OK" exc.txt
