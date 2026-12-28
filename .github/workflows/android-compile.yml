@@ -678,6 +678,8 @@ jobs:
           xargs -P 8 -n 1 bash tests/bintests/run_one.sh < tests/bintests/lfs64.txt > "$OUT/bintests_out.txt" 2>&1 || true
           # print the per-file result lines (without the long FAILOP blocks) and any errors
           grep -vE "^FAILOP |^FAIL tcid=" "$OUT/bintests_out.txt" | tail -90
+          echo "=== FAILOP aggregate ==="
+          awk '/^FAILOP /{c[$2]+=$3} END {for(k in c) printf "%8d %s\n", c[k], k}' "$OUT/bintests_out.txt" | sort -rn | head -80
           want=$(wc -l < tests/bintests/lfs64.txt)
           got=$(grep -c "FAIL 0 " "$OUT/bintests_out.txt" || true)
           echo "files OK: $got / $want"
