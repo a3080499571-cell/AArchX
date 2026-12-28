@@ -581,7 +581,12 @@ int ocerz_android_bind_imports_at(const char *path, uint64_t add_slide, int *unk
                    symbol's address + 16, i.e. slot 2; without it every C++
                    catch fell back to comparing type names). */
                 if ((strncmp(s.sectname, "__objc_data", sizeof s.sectname) == 0 ||
-                     strncmp(s.sectname, "__const", sizeof s.sectname) == 0) &&
+                     strncmp(s.sectname, "__const", sizeof s.sectname) == 0 ||
+                     /* _OBJC_CLASS_$_X references made by an image live here
+                        (classrefs is not an indirect-symbol section): the
+                        classic bind stream must fill it or a guest message to
+                        such a class dereferences a stale word */
+                     strncmp(s.sectname, "__objc_classrefs", sizeof s.sectname) == 0) &&
                     nobjc_data < (int)(sizeof objc_data / sizeof objc_data[0])) {
                     objc_data[nobjc_data].start = s.addr + add_slide;
                     objc_data[nobjc_data].end = s.addr + s.size + add_slide;

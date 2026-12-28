@@ -55,6 +55,7 @@
 const void *ocerz_android_bridge_fn(int number);
 int ocerz_android_bridge_lookup(const char *name);
 const void *ocerz_android_bridge_lookup_data(const char *name);
+int ocerz_android_bridge_register_data(const char *name, const void *addr);
 
 /* src/android_objc_enc.c */
 int ocerz_android_objc_notation(const char *encoding, char *out, size_t outlen, int *nargs);
@@ -230,6 +231,559 @@ static uint64_t send_forwarding_target(void *recv, void *sel, OcerzCPU *cpu)
     return tmp.gpr[OCERZ_RAX];
 }
 
+/* ---- slow forwarding: NSMethodSignature and NSInvocation -----------------
+ * When -forwardingTargetForSelector: answers nil, the Objective-C runtime asks
+ * the receiver's -methodSignatureForSelector: for a signature, builds an
+ * NSInvocation around the original message, and sends it -forwardInvocation:.
+ * Machlator's runtime has neither class, so the two are created here on the
+ * host runtime (objc_allocateClassPair + class_addMethod) with methods
+ * implemented as host C functions.  An invocation carries a snapshot of the
+ * guest registers at the original send: the arguments live there, and
+ * -invokeWithTarget: replays the send through the host objc_msgSend with the
+ * snapshot's argument registers. */
+#define FF_MAX_ARGS 32
+#define FF_TOK 48
+
+struct ff_msig {
+    void *isa;
+    char *types;
+    int nargs;
+    int ret_size;
+    char ret[FF_TOK];
+    char arg[FF_MAX_ARGS][FF_TOK];
+    int size[FF_MAX_ARGS];
+    int fp[FF_MAX_ARGS];
+};
+
+struct ff_inv {
+    void *isa;
+    struct ff_msig sig;      /* embedded: -methodSignature returns this */
+    uint64_t sel;
+    void *target;
+    OcerzCPU snap;           /* guest registers at the original send */
+    uint8_t ret[64];
+    int has_ret;
+};
+
+static const char *ff_skip_quals(const char *p)
+{
+    while (*p == 'r' || *p == 'n' || *p == 'N' || *p == 'o' || *p == 'O' || *p == 'R' || *p == 'V' || *p == 'A')
+        p++;
+    return p;
+}
+
+static const char *ff_group_end(const char *p, char open, char close)
+{
+    int depth = 0;
+    while (*p) {
+        if (*p == '"') {
+            p++;
+            while (*p && *p != '"') p++;
+            if (!*p) break;
+        } else if (*p == open) {
+            depth++;
+        } else if (*p == close) {
+            depth--;
+            if (depth == 0) { p++; break; }
+        }
+        p++;
+    }
+    return p;
+}
+
+/* end of one type token (qualifiers included) */
+static const char *ff_type_end(const char *p)
+{
+    p = ff_skip_quals(p);
+    switch (*p) {
+    case '\0': return p;
+    case '@':
+        p++;
+        if (*p == '?') p++;
+        else if (*p == '"') {
+            p++;
+            while (*p && *p != '"') p++;
+            if (*p) p++;
+        }
+        return p;
+    case '^': return ff_type_end(p + 1);
+    case '{': return ff_group_end(p, '{', '}');
+    case '(': return ff_group_end(p, '(', ')');
+    case '[': return ff_group_end(p, '[', ']');
+    case 'b':
+        p++;
+        while (*p >= '0' && *p <= '9') p++;
+        return p;
+    case 'j':
+        return ff_type_end(p + 1);
+    default:
+        return p + 1;
+    }
+}
+
+static int ff_type_size(const char *t, const char *end)
+{
+    const char *p = ff_skip_quals(t);
+    if (p >= end) return 0;
+    switch (*p) {
+    case 'v': return 0;
+    case 'c': case 'C': case 'B': return 1;
+    case 's': case 'S': return 2;
+    case 'i': case 'I': case 'f': return 4;
+    case 'l': case 'L': case 'q': case 'Q': case 'd': return 8;
+    case 'D': return 16;
+    case '@': case '#': case ':': case '*': case '?': case '^': case 'b': return 8;
+    case '{': {
+        const char *q = p + 1;
+        while (q < end && *q != '=' && *q != '}') q++;
+        if (q >= end || *q == '}') return 0;
+        q++;
+        int off = 0;
+        while (q < end && *q != '}') {
+            const char *e = ff_type_end(q);
+            int sz = ff_type_size(q, e);
+            if (sz == 0) { q = e; continue; }
+            int al = sz > 8 ? 8 : sz;
+            off = (off + al - 1) & ~(al - 1);
+            off += sz;
+            q = e;
+            if (q < end && *q == '"') {
+                q++;
+                while (q < end && *q != '"') q++;
+                if (q < end) q++;
+            }
+        }
+        return off;
+    }
+    case '(': {
+        const char *q = p + 1;
+        int max = 0;
+        while (q < end && *q != '=' && *q != ')') q++;
+        if (q >= end || *q == ')') return 0;
+        q++;
+        while (q < end && *q != ')') {
+            const char *e = ff_type_end(q);
+            int sz = ff_type_size(q, e);
+            if (sz > max) max = sz;
+            q = e;
+        }
+        return max;
+    }
+    case '[': {
+        const char *q = p + 1;
+        int n = 0;
+        while (q < end && *q >= '0' && *q <= '9') { n = n * 10 + (*q - '0'); q++; }
+        const char *e = ff_type_end(q);
+        return n * ff_type_size(q, e);
+    }
+    default: return 8;
+    }
+}
+
+static int ff_is_fp(const char *t)
+{
+    const char *p = ff_skip_quals(t);
+    return *p == 'f' || *p == 'd' || *p == 'D';
+}
+
+static void ff_parse_msig(struct ff_msig *s, const char *types)
+{
+    memset(s, 0, sizeof *s);
+    if (!types) return;
+    s->types = strdup(types);
+    const char *p = types;
+    const char *e = ff_type_end(p);
+    size_t len = (size_t)(e - p);
+    if (len >= FF_TOK) len = FF_TOK - 1;
+    memcpy(s->ret, p, len);
+    s->ret[len] = 0;
+    s->ret_size = ff_type_size(s->ret, s->ret + len);
+    p = e;
+    while (*p >= '0' && *p <= '9') p++;
+    while (*p && s->nargs < FF_MAX_ARGS) {
+        e = ff_type_end(p);
+        len = (size_t)(e - p);
+        if (len >= FF_TOK) len = FF_TOK - 1;
+        memcpy(s->arg[s->nargs], p, len);
+        s->arg[s->nargs][len] = 0;
+        s->size[s->nargs] = ff_type_size(s->arg[s->nargs], s->arg[s->nargs] + len);
+        s->fp[s->nargs] = ff_is_fp(s->arg[s->nargs]);
+        s->nargs++;
+        p = e;
+        while (*p >= '0' && *p <= '9') p++;
+    }
+}
+
+static void *g_ff_msig_cls;
+static void *g_ff_inv_cls;
+static int g_ff_state;
+
+static struct ff_msig *ff_msig_new(const char *types)
+{
+    struct ff_msig *s = (struct ff_msig *)calloc(1, sizeof *s);
+    if (!s) return NULL;
+    ff_parse_msig(s, types);
+    s->isa = g_ff_msig_cls;
+    return s;
+}
+
+/* the host C methods of the two classes */
+static void *ff_msig_sigWithTypes(void *cls, void *cmd, const char *types)
+{ (void)cls; (void)cmd; return ff_msig_new(types); }
+static uint64_t ff_msig_numberOfArguments(struct ff_msig *s, void *cmd)
+{ (void)cmd; return (uint64_t)s->nargs; }
+static const char *ff_msig_getArgType(struct ff_msig *s, void *cmd, uint64_t idx)
+{ (void)cmd; return idx < (uint64_t)s->nargs ? s->arg[idx] : NULL; }
+static const char *ff_msig_returnType(struct ff_msig *s, void *cmd)
+{ (void)cmd; return s->ret; }
+static uint64_t ff_msig_returnLength(struct ff_msig *s, void *cmd)
+{ (void)cmd; return (uint64_t)s->ret_size; }
+static uint64_t ff_msig_zero(struct ff_msig *s, void *cmd)
+{ (void)s; (void)cmd; return 0; }
+
+static int ff_arg_value(struct ff_inv *inv, int idx, void *out);
+static void ff_arg_store(struct ff_inv *inv, int idx, const void *buf);
+static void ff_inv_run(struct ff_inv *inv, void *target);
+
+static struct ff_inv *ff_inv_new(struct ff_msig *sig)
+{
+    struct ff_inv *inv = (struct ff_inv *)calloc(1, sizeof *inv);
+    if (!inv) return NULL;
+    ff_parse_msig(&inv->sig, sig ? sig->types : NULL);
+    inv->sig.isa = g_ff_msig_cls;
+    inv->isa = g_ff_inv_cls;
+    return inv;
+}
+
+static void *ff_inv_with_sig(void *cls, void *cmd, void *sigobj)
+{
+    (void)cls; (void)cmd;
+    if (!sigobj)
+        return NULL;
+    if (*(void **)(uintptr_t)sigobj != g_ff_msig_cls)
+        return NULL;
+    return ff_inv_new((struct ff_msig *)(uintptr_t)sigobj);
+}
+static void *ff_inv_methodSig(struct ff_inv *inv, void *cmd)
+{ (void)cmd; return &inv->sig; }
+static uint64_t ff_inv_selector(struct ff_inv *inv, void *cmd)
+{ (void)cmd; return inv->sel; }
+static void ff_inv_setSelector(struct ff_inv *inv, void *cmd, uint64_t sel)
+{ (void)cmd; inv->sel = sel; }
+static void *ff_inv_target(struct ff_inv *inv, void *cmd)
+{ (void)cmd; return inv->target; }
+static void ff_inv_setTarget(struct ff_inv *inv, void *cmd, void *t)
+{ (void)cmd; inv->target = t; }
+static void ff_inv_getArg(struct ff_inv *inv, void *cmd, void *buf, uint64_t idx)
+{ (void)cmd; if (buf) ff_arg_value(inv, (int)idx, buf); }
+static void ff_inv_setArg(struct ff_inv *inv, void *cmd, void *buf, uint64_t idx)
+{ (void)cmd; if (buf) ff_arg_store(inv, (int)idx, buf); }
+static void ff_inv_invoke(struct ff_inv *inv, void *cmd)
+{ (void)cmd; ff_inv_run(inv, inv->target); }
+static void ff_inv_invokeWithTarget(struct ff_inv *inv, void *cmd, void *target)
+{ (void)cmd; ff_inv_run(inv, target ? target : inv->target); }
+static void *ff_inv_returnValue(struct ff_inv *inv, void *cmd)
+{ (void)cmd; return inv->ret; }
+static void ff_inv_setReturnValue(struct ff_inv *inv, void *cmd, const void *buf)
+{
+    (void)cmd;
+    if (!buf) return;
+    int sz = inv->sig.ret_size;
+    if (sz <= 0) sz = 8;
+    if (sz > (int)sizeof inv->ret) sz = (int)sizeof inv->ret;
+    memset(inv->ret, 0, sizeof inv->ret);
+    memcpy(inv->ret, buf, (size_t)sz);
+    inv->has_ret = 1;
+}
+static void ff_inv_retain(struct ff_inv *inv, void *cmd)
+{ (void)inv; (void)cmd; }
+
+static void ff_addm(void *cls, const char *name, const void *imp, const char *types)
+{
+    if (!cls || !imp || !g_host.sel_registerName || !g_host.class_addMethod)
+        return;
+    void *sel = g_host.sel_registerName(name);
+    if (!sel)
+        return;
+    g_host.class_addMethod(cls, sel, (void *)imp, types);
+    oc_type_remember(cls, sel, types);
+}
+
+/* Create NSMethodSignature and NSInvocation on the host runtime and register
+ * their class symbols for the guest's imports. */
+static void ensure_forwarding_classes(void)
+{
+    if (g_ff_state)
+        return;
+    if (!g_host.objc_allocateClassPair || !g_host.objc_registerClassPair || !g_host.class_addMethod ||
+        !g_host.sel_registerName || !g_host.objc_getClass) {
+        return;
+    }
+    void *root = g_host.objc_getClass("NSObject");
+    if (!root)
+        return;
+    void *ms = g_host.objc_allocateClassPair(root, "NSMethodSignature", 0);
+    void *iv = g_host.objc_allocateClassPair(root, "NSInvocation", 0);
+    if (!ms || !iv)
+        return;
+    ff_addm(g_host.object_getClass(ms), "signatureWithObjCTypes:", (const void *)ff_msig_sigWithTypes, "@24@0:8r*16");
+    ff_addm(ms, "numberOfArguments", (const void *)ff_msig_numberOfArguments, "Q16@0:8");
+    ff_addm(ms, "getArgumentTypeAtIndex:", (const void *)ff_msig_getArgType, "r*24@0:8Q16");
+    ff_addm(ms, "methodReturnType", (const void *)ff_msig_returnType, "r*16@0:8");
+    ff_addm(ms, "methodReturnLength", (const void *)ff_msig_returnLength, "Q16@0:8");
+    ff_addm(ms, "frameLength", (const void *)ff_msig_zero, "Q16@0:8");
+    ff_addm(ms, "isOneway", (const void *)ff_msig_zero, "B16@0:8");
+    g_host.objc_registerClassPair(ms);
+
+    ff_addm(g_host.object_getClass(iv), "invocationWithMethodSignature:", (const void *)ff_inv_with_sig, "@24@0:8@16");
+    ff_addm(iv, "methodSignature", (const void *)ff_inv_methodSig, "@16@0:8");
+    ff_addm(iv, "selector", (const void *)ff_inv_selector, ":16@0:8");
+    ff_addm(iv, "setSelector:", (const void *)ff_inv_setSelector, "v24@0:8:16");
+    ff_addm(iv, "target", (const void *)ff_inv_target, "@16@0:8");
+    ff_addm(iv, "setTarget:", (const void *)ff_inv_setTarget, "v24@0:8@16");
+    ff_addm(iv, "getArgument:atIndex:", (const void *)ff_inv_getArg, "v32@0:8^v16q24");
+    ff_addm(iv, "setArgument:atIndex:", (const void *)ff_inv_setArg, "v32@0:8^v16q24");
+    ff_addm(iv, "invoke", (const void *)ff_inv_invoke, "v16@0:8");
+    ff_addm(iv, "invokeWithTarget:", (const void *)ff_inv_invokeWithTarget, "v24@0:8@16");
+    ff_addm(iv, "returnValue", (const void *)ff_inv_returnValue, "^v16@0:8");
+    ff_addm(iv, "setReturnValue:", (const void *)ff_inv_setReturnValue, "v24@0:8^v16");
+    ff_addm(iv, "retainArguments", (const void *)ff_inv_retain, "v16@0:8");
+    g_host.objc_registerClassPair(iv);
+
+    g_ff_msig_cls = ms;
+    g_ff_inv_cls = iv;
+    ocerz_android_bridge_register_data("_OBJC_CLASS_$_NSMethodSignature", ms);
+    ocerz_android_bridge_register_data("_OBJC_CLASS_$_NSInvocation", iv);
+    g_ff_state = 1;
+}
+
+/* Argument `idx` of the original message (0 = self, 1 = _cmd) into `out`:
+ * x86_64 SysV — integer args fill rdi,rsi,rdx,rcx,r8,r9; fp args fill xmm0-7;
+ * the rest on the stack at [rsp+8] (rsp holds the return address the call
+ * pushed). */
+static int ff_arg_value(struct ff_inv *inv, int idx, void *out)
+{
+    struct ff_msig *s = &inv->sig;
+    if (idx < 0 || idx >= s->nargs)
+        return 0;
+    int sz = s->size[idx] <= 0 ? 8 : s->size[idx];
+    if (sz > 64) sz = 64;
+    memset(out, 0, (size_t)sz);
+    static const int ireg[6] = { OCERZ_RDI, OCERZ_RSI, OCERZ_RDX, OCERZ_RCX, OCERZ_R8, OCERZ_R9 };
+    int gp = 0, fp = 0, stk = 0;
+    for (int i = 0; i <= idx; i++) {
+        int sz_i = s->size[i] <= 0 ? 8 : s->size[i];
+        if (s->fp[i]) {
+            if (i == idx) {
+                if (fp < 8) {
+                    uint64_t v = inv->snap.xmm[fp].lo;
+                    memcpy(out, &v, (size_t)(sz < 8 ? sz : 8));
+                    return 1;
+                }
+                return 0;
+            }
+            fp++;
+            continue;
+        }
+        int nr = (sz_i + 7) / 8;
+        if (nr < 1) nr = 1;
+        if (gp + nr <= 6) {
+            if (i == idx) {
+                for (int k = 0; k < nr; k++) {
+                    int rem = sz - k * 8;
+                    uint64_t v = inv->snap.gpr[ireg[gp + k]];
+                    memcpy((uint8_t *)out + k * 8, &v, (size_t)(rem < 8 ? rem : 8));
+                }
+                return 1;
+            }
+            gp += nr;
+        } else {
+            if (i == idx) {
+                uint64_t addr = inv->snap.gpr[OCERZ_RSP] + 8 + (uint64_t)stk;
+                for (int k = 0; k < sz; k++)
+                    ((uint8_t *)out)[k] = (uint8_t)ocerz_ld(addr + (uint64_t)k, 1);
+                return 1;
+            }
+            stk += (sz_i + 7) & ~7;
+        }
+    }
+    return 0;
+}
+
+static void ff_arg_store(struct ff_inv *inv, int idx, const void *buf)
+{
+    struct ff_msig *s = &inv->sig;
+    if (idx < 0 || idx >= s->nargs)
+        return;
+    static const int ireg[6] = { OCERZ_RDI, OCERZ_RSI, OCERZ_RDX, OCERZ_RCX, OCERZ_R8, OCERZ_R9 };
+    int sz = s->size[idx] <= 0 ? 8 : s->size[idx];
+    if (sz > 64) sz = 64;
+    int gp = 0, fp = 0;
+    for (int i = 0; i < idx; i++) {
+        int sz_i = s->size[i] <= 0 ? 8 : s->size[i];
+        if (s->fp[i]) { fp++; continue; }
+        int nr = (sz_i + 7) / 8;
+        if (nr < 1) nr = 1;
+        if (gp + nr <= 6) gp += nr;
+    }
+    if (s->fp[idx]) {
+        if (fp < 8) {
+            uint64_t v = 0;
+            memcpy(&v, buf, (size_t)(sz < 8 ? sz : 8));
+            inv->snap.xmm[fp].lo = v;
+        }
+        return;
+    }
+    int nr = (sz + 7) / 8;
+    if (nr < 1) nr = 1;
+    if (gp + nr <= 6) {
+        for (int k = 0; k < nr; k++) {
+            int rem = sz - k * 8;
+            uint64_t v = 0;
+            memcpy(&v, (const uint8_t *)buf + k * 8, (size_t)(rem < 8 ? rem : 8));
+            inv->snap.gpr[ireg[gp + k]] = v;
+        }
+    }
+}
+
+/* -invoke / -invokeWithTarget: send the recorded message to `target` through
+ * the host objc_msgSend with the snapshot's argument registers, then keep the
+ * result in the invocation's return buffer (what -returnValue answers). */
+static void ff_inv_run(struct ff_inv *inv, void *target)
+{
+    char notation[OCERZ_OBJC_NOTATION_MAX];
+    OcerzAbiSig sig;
+    if (ocerz_android_objc_notation(inv->sig.types, notation, sizeof notation, NULL) != 0)
+        return;
+    if (ocerz_abi_parse(notation, &sig) != 0)
+        return;
+    void *fn = find_host("_objc_msgSend");
+    if (!fn)
+        return;
+    OcerzCPU tmp = inv->snap;
+    tmp.gpr[OCERZ_RDI] = (uint64_t)(uintptr_t)target;
+    tmp.gpr[OCERZ_RSI] = inv->sel;
+    uint64_t sr = tmp.rip, ss = tmp.gpr[OCERZ_RSP];
+    if (ocerz_abi_perform(&sig, fn, &tmp) != OCERZ_STEP_OK)
+        return;
+    tmp.rip = sr; tmp.gpr[OCERZ_RSP] = ss;
+    memset(inv->ret, 0, sizeof inv->ret);
+    inv->has_ret = 0;
+    switch (sig.ret) {
+    case 'v':
+        break;
+    case 'f': { uint32_t v = (uint32_t)tmp.xmm[0].lo; memcpy(inv->ret, &v, 4); inv->has_ret = 1; break; }
+    case 'd': { uint64_t v = tmp.xmm[0].lo; memcpy(inv->ret, &v, 8); inv->has_ret = 1; break; }
+    case '{':
+        if (sig.ret_struct.size <= 16) {
+            memcpy(inv->ret, &tmp.gpr[OCERZ_RAX], 8);
+            if (sig.ret_struct.size > 8)
+                memcpy(inv->ret + 8, &tmp.gpr[OCERZ_RDX], 8);
+            inv->has_ret = 1;
+        }
+        break;
+    default: {
+        uint64_t v = tmp.gpr[OCERZ_RAX];
+        memcpy(inv->ret, &v, 8);
+        inv->has_ret = 1;
+        break;
+    }
+    }
+}
+
+/* The slow forwarding path of objc_msgSend: no method found for `sel`, so ask
+ * -methodSignatureForSelector:, build an NSInvocation, send it
+ * -forwardInvocation:, and hand the invocation's return value back as the
+ * message's own result.  Returns 1 when handled. */
+static int slow_forward_send(OcerzCPU *cpu, uint64_t recv, uint64_t sel)
+{
+    if (!class_registration_ready())
+        return 0;
+    void *r = (void *)(uintptr_t)recv;
+    void *cls = g_host.object_getClass(r);
+    if (!cls)
+        return 0;
+    void *fsel = g_host.sel_registerName("forwardInvocation:");
+    void *msel = g_host.sel_registerName("methodSignatureForSelector:");
+    if (!fsel || !msel)
+        return 0;
+    if (!g_host.class_getInstanceMethod(cls, fsel))
+        return 0;
+    ensure_forwarding_classes();
+    if (!g_ff_msig_cls)
+        return 0;
+    void *fn = find_host("_objc_msgSend");
+    OcerzAbiSig sig;
+    if (!fn || ocerz_abi_parse("p(ppp)", &sig) != 0)
+        return 0;
+
+    OcerzCPU tmp = *cpu;
+    tmp.gpr[OCERZ_RDI] = recv;
+    tmp.gpr[OCERZ_RSI] = (uint64_t)(uintptr_t)msel;
+    tmp.gpr[OCERZ_RDX] = sel;
+    uint64_t sr = tmp.rip, ss = tmp.gpr[OCERZ_RSP];
+    if (ocerz_abi_perform(&sig, fn, &tmp) != OCERZ_STEP_OK)
+        return 0;
+    tmp.rip = sr; tmp.gpr[OCERZ_RSP] = ss;
+    uint64_t sigobj = tmp.gpr[OCERZ_RAX];
+    if (!sigobj || *(void **)(uintptr_t)sigobj != g_ff_msig_cls)
+        return 0;
+    struct ff_msig *ms = (struct ff_msig *)(uintptr_t)sigobj;
+    if (!ms->types || ms->nargs < 2)
+        return 0;
+
+    struct ff_inv *inv = ff_inv_new(ms);
+    if (!inv)
+        return 0;
+    inv->sel = sel;
+    inv->target = r;
+    inv->snap = *cpu;
+
+    OcerzAbiSig vsig;
+    if (ocerz_abi_parse("v(ppp)", &vsig) != 0) {
+        free(inv->sig.types);
+        free(inv);
+        return 0;
+    }
+    tmp = *cpu;
+    tmp.gpr[OCERZ_RDI] = recv;
+    tmp.gpr[OCERZ_RSI] = (uint64_t)(uintptr_t)fsel;
+    tmp.gpr[OCERZ_RDX] = (uint64_t)(uintptr_t)inv;
+    sr = tmp.rip; ss = tmp.gpr[OCERZ_RSP];
+    int rc = ocerz_abi_perform(&vsig, fn, &tmp);
+    tmp.rip = sr; tmp.gpr[OCERZ_RSP] = ss;
+    if (rc != OCERZ_STEP_OK) {
+        free(inv->sig.types);
+        free(inv);
+        return 0;
+    }
+
+    /* copy the invocation's return value back as the original message's */
+    if (inv->has_ret) {
+        char r0 = inv->sig.ret[0];
+        if (r0 == 'f') {
+            uint32_t v = 0;
+            memcpy(&v, inv->ret, 4);
+            cpu->xmm[0].lo = v;
+            cpu->xmm[0].hi = 0;
+        } else if (r0 == 'd') {
+            uint64_t v = 0;
+            memcpy(&v, inv->ret, 8);
+            cpu->xmm[0].lo = v;
+            cpu->xmm[0].hi = 0;
+        } else {
+            uint64_t v = 0;
+            memcpy(&v, inv->ret, 8);
+            cpu->gpr[OCERZ_RAX] = v;
+        }
+    } else {
+        cpu->gpr[OCERZ_RAX] = 0;
+    }
+    free(inv->sig.types);
+    free(inv);
+    return 1;
+}
+
 int ocerz_android_objc_msgsend_kind(OcerzCPU *cpu, int kind)
 {
     if (!host_ready())
@@ -242,7 +796,6 @@ int ocerz_android_objc_msgsend_kind(OcerzCPU *cpu, int kind)
     uint64_t sel = is_stret ? cpu->gpr[OCERZ_RDX] : cpu->gpr[OCERZ_RSI];
     if (!recv)
         return OCERZ_STEP_OK;      /* nil receiver: objc_msgSend returns 0 */
-
     char notation[OCERZ_OBJC_NOTATION_MAX];
     OcerzAbiSig sig;
     int have = 0;
@@ -282,6 +835,11 @@ int ocerz_android_objc_msgsend_kind(OcerzCPU *cpu, int kind)
                                   notation, (int)sizeof notation) == 0)
                 have = ocerz_abi_parse(notation, &sig) == 0;
         }
+    }
+
+    if (!have && kind == 1 && recv && sel) {
+        if (slow_forward_send(cpu, recv, sel) == 1)
+            return OCERZ_STEP_OK;
     }
 
     if (!have) {
@@ -337,6 +895,7 @@ int ocerz_android_objc_register(void)
     ocerz_android_exc_register();
     if (!host_ready())
         return -1;
+    ensure_forwarding_classes();
     /* Always call: when the runtime has already registered _objc_msgSend as a plain function
        (its symbol table is registered in full before a run), this upgrades that entry into the
        dynamic one.  Returning early on the lookup was a bug: the guest kept the generic

@@ -73,6 +73,7 @@ jobs:
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_arg6 tests/android/test_arg6.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_dylib_init tests/android/test_dylib_init.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_sig tests/android/test_objc_sig.c -ldl
+          "$cc" -target aarch64-linux-android24 -O2 -o out/test_objc_forward tests/android/test_objc_forward.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_commpage tests/android/test_commpage.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_dylib_chain tests/android/test_dylib_chain.c -ldl
           "$cc" -target aarch64-linux-android24 -O2 -o out/test_initfunc tests/android/test_initfunc.c -ldl
@@ -159,6 +160,7 @@ jobs:
             out/test_arg6
             out/test_dylib_init
             out/test_objc_sig
+            out/test_objc_forward
             out/test_commpage
             out/test_dylib_chain
             out/test_initfunc
@@ -235,6 +237,7 @@ jobs:
             tests/android/data/manyblocks
             tests/android/data/dinittest
             tests/android/data/x86_objc_sig
+            tests/android/data/x86_objc_forward
             tests/android/data/chaintest
             tests/android/data/x86_init
             tests/android/data/x86_kevent64
@@ -351,6 +354,10 @@ jobs:
           grep -q "saw 'hi'" ptr2.txt
           echo "PTR OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_dylib_run" tests/android/test_dylib_run.c -ldl
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_objc_forward" tests/android/test_objc_forward.c -ldl
+          "$OUT/test_objc_forward" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_objc_forward" | tee objc_forward.txt
+          grep -q "exit 42" objc_forward.txt
+          echo "OBJC FORWARD OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_objc_sig" tests/android/test_objc_sig.c -ldl
           "$OUT/test_objc_sig" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_objc_sig" | tee objc_sig.txt
           grep -q "exit 8" objc_sig.txt
