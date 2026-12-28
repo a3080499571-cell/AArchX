@@ -641,6 +641,39 @@ jobs:
           grep -q "FAIL 0" "$OUT/binit_out.txt"
           echo "BINIT OK"
 
+  bintests-check:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang, llvm, python3
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update || true
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends clang llvm python3 || true
+          command -v llvm-objdump || sudo ln -sf "$(command -v llvm-objdump-18 || ls /usr/lib/llvm-18/bin/llvm-objdump)" /usr/local/bin/llvm-objdump || true
+          llvm-objdump --version | head -1 || true
+
+      - name: Build the decode differential and check a bintests PE subset
+        run: |
+          set -e
+          OUT="$PWD/bintests-build"; mkdir -p "$OUT/pe"
+          FLAGS="-target aarch64-linux-gnu -march=armv8.1-a -fPIC -O2 -Iinclude"
+          clang $FLAGS -c src/decode.c -o "$OUT/decode.o"
+          clang $FLAGS -O2 -Iinclude tests/bintests/bt_diff.c "$OUT/decode.o" -o "$OUT/bt_diff"
+          BASE="https://media.githubusercontent.com/media/aftermathlabs/bintests/master"
+          for rel in 64bit/md5.exe 64bit/sha1.exe 64bit/rc4.exe 64bit/aes_encrypt.exe \
+                     64bit/nested_collided.exe 64bit/f32_eq.exe 64bit/i64_to_f64.exe \
+                     benchmark/coremark64.exe 64bit/aesgcmtest.exe 64bit/asn1_decode_test.exe; do
+            name=$(echo "$rel" | tr '/' '_')
+            curl -fsSL --retry 5 --max-time 180 -o "$OUT/pe/$name" "$BASE/$rel"
+            python3 tests/bintests/bt_insnlist.py "$OUT/pe/$name" "$OUT/$name.txt" >/dev/null
+            r=$("$OUT/bt_diff" "$OUT/$name.txt" | tail -1)
+            echo "$rel: $r"
+            echo "$r" | grep -q "FAIL 0 "
+          done
+          echo "BINTESTS OK"
+
   coremark-bench:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
