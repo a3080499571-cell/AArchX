@@ -681,8 +681,13 @@ static int op_shiftd(OcerzVM *vm, OcerzCPU *cpu, const X86Insn *insn)
     uint64_t src = ocerz_trunc(ocerz_read_op(cpu, insn, &insn->ops[1]), size);
     unsigned cnt = (unsigned)(ocerz_read_op(cpu, insn, &insn->ops[2]) & mask);
     (void)vm;
-    if (cnt == 0)
+    if (cnt == 0) {
+        /* A count of 0 leaves the operand value unchanged, but the write still
+           happens: on x86-64 a 32-bit destination is zero-extended into the
+           64-bit register (qemu and the BiNit dataset agree). */
+        ocerz_write_op(cpu, insn, &insn->ops[0], dst);
         return OCERZ_STEP_OK;
+    }
     uint64_t res;
     if (insn->op == OCERZ_OP_SHLD) {
         __uint128_t big = ((__uint128_t)dst << bits) | src;
@@ -1295,7 +1300,10 @@ static int op_atomic(OcerzVM *vm, OcerzCPU *cpu, const X86Insn *insn)
             /* Intel hardware compares the accumulator with the destination: flags are acc - dest
                (verified against qemu and the BiNit hardware dataset). */
             ocerz_flags_sub(cpu, size, acc, seen, 0, acc - seen);
-            write_acc(cpu, size, ok ? acc : seen);
+            /* on a match the accumulator is unchanged; rewriting it would zero
+               extend the 64-bit register on a 32-bit cmpxchg */
+            if (!ok)
+                write_acc(cpu, size, seen);
             return OCERZ_STEP_OK;
         }
         uint64_t d = ocerz_read_op(cpu, insn, &insn->ops[0]);

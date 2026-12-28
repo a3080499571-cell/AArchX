@@ -52,6 +52,20 @@ for t in ('instructions', 'test_cases', 'test_results'):
 FL = {'CF': 0, 'PF': 1, 'AF': 2, 'ZF': 3, 'SF': 4, 'OF': 5}
 regs = ['rax', 'rbx', 'rcx', 'rdx', 'r8', 'r9', 'rbp', 'rsp']
 
+_WORD_REGS = {'ax', 'bx', 'cx', 'dx', 'si', 'di', 'bp', 'sp'}
+
+def _is_word_dest(part0: str) -> bool:
+    """part0 is '<mnemonic> <dest>'; True when the destination is 16-bit."""
+    bits = part0.strip().lower().split(None, 1)
+    if len(bits) != 2:
+        return False
+    d = bits[1].strip()
+    if 'word ptr' in d:
+        return True
+    if d in _WORD_REGS:
+        return True
+    return d.startswith('r') and d.endswith('w') and d[1:-1].isdigit()
+
 def skip(instruction: str) -> bool:
     """Rows whose oracle value is not a property of the x86 semantics."""
     s = instruction.strip().lower()
@@ -59,17 +73,57 @@ def skip(instruction: str) -> bool:
         return True
     if s.startswith(('shld ', 'shrd ')):
         parts = s.split(',')
-        if len(parts) == 3 and 'word ptr' in parts[0] and parts[2].strip() != 'cl':
+        if len(parts) == 3 and parts[2].strip() != 'cl' and _is_word_dest(parts[0]):
             # 16-bit shld/shrd with a count >= the operand width is undefined
-            # (SDM).  The dataset also carries CL counts: those are filtered
-            # per state below, where CL is known.
-            try:
-                c = int(parts[2].strip(), 0) & 31
-            except ValueError:
-                return False
-            if c >= 16:
-                return True
+            # (SDM).  CL counts are filtered per state below, where CL is known.
+            rest = parts[0].split(None, 1)
+            if len(rest) == 2:
+                try:
+                    c = int(parts[2].strip(), 0) & 31
+                except ValueError:
+                    return False
+                if c >= 16:
+                    return True
     return False
+
+
+def bt_mem_offset_reg(instruction: str):
+    """For bts/btr/btc/bt with a memory operand and a register bit offset,
+    return the offset register name, else None."""
+    s = instruction.strip().lower()
+    if not s.startswith(('bt ', 'bts ', 'btr ', 'btc ')):
+        return None
+    if 'ptr [' not in s and '[' not in s:
+        return None
+    parts = s.split(',')
+    if len(parts) != 2:
+        return None
+    reg = parts[1].strip()
+    if reg.startswith(('e', 'r')) or reg in ('ax', 'bx', 'cx', 'dx', 'si', 'di', 'bp', 'sp'):
+        return reg
+    return None
+
+
+def _reg_key(reg: str) -> str:
+    names = {'eax': 'rax', 'ebx': 'rbx', 'ecx': 'rcx', 'edx': 'rdx',
+             'ax': 'rax', 'bx': 'rbx', 'cx': 'rcx', 'dx': 'rdx',
+             'al': 'rax', 'bl': 'rbx', 'cl': 'rcx', 'dl': 'rdx'}
+    return names.get(reg, reg)
+
+
+def bt_offset_out_of_window(instruction: str, st: dict) -> bool:
+    """bts/bt/btr/btc memory form with a register bit offset: the dataset only
+    records 8 bytes (64 bits) of the memory operand; an offset outside [0,64)
+    reads or writes beyond the recorded window, so its oracle value is not
+    comparable."""
+    reg = bt_mem_offset_reg(instruction)
+    if reg is None:
+        return False
+    key = _reg_key(reg)
+    v = int(st.get(key, 0)) & 0xffffffffffffffff
+    if v >= (1 << 63):
+        v -= (1 << 64)          # register bit offset is signed
+    return v < 0 or v >= 64
 
 # test_cases + instructions is small enough to hold in a dict (11.5k rows)
 cases = {}
@@ -103,7 +157,14 @@ def is_word_shift_cl(instruction: str) -> bool:
     REX prefix (0x43 before 0f) that a prefix-based match misses.
     """
     s = instruction.strip().lower()
-    return s.startswith(('shld ', 'shrd ')) and 'word ptr' in s and s.endswith(', cl')
+    if not (s.startswith(('shld ', 'shrd ')) and s.endswith(', cl')):
+        return False
+    if 'word ptr' in s:
+        return True
+    # register form: 16-bit destination (ax/bx/cx/dx/si/di/bp/sp or rNw)
+    first = s.split(None, 1)[1].split(',')[0].strip()
+    return first in ('ax', 'bx', 'cx', 'dx', 'si', 'di', 'bp', 'sp') or \
+           (first.startswith('r') and first.endswith('w'))
 
 def v(d, k):
     return str(d[k]) if d is not None and k in d else '-'
@@ -127,6 +188,8 @@ with open(out, 'w') as f:
                 # 16-bit shld/shrd with CL >= 16: undefined per the SDM
                 if (st.get('rcx', 0) & 31) >= 16:
                     continue
+            if bt_offset_out_of_window(instr, st):
+                continue
             init = [str(st.get(r, 0)) for r in regs] + [str(st.get('flag', 0)),
                     ('1' if 'mem0_value' in st else '0'), str(st.get('mem0_value', 0))]
             if exc:

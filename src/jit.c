@@ -14341,7 +14341,11 @@ static int emit_shiftd32(A64Buf *b, const X86Insn *insn, uint64_t need)
     if (!cl && c->kind != OCERZ_OPK_IMM) return 0;
     unsigned icnt = cl ? 0 : (unsigned)c->imm & 31u;
     if (!dmem && !cl && pin_slot(d->reg) >= 0 && pin_slot(s->reg) >= 0) {
-        if (icnt == 0) return 1;
+        if (icnt == 0) {
+            /* a count of 0 leaves the value, but a 32-bit write zero-extends */
+            a64_mov_reg(b, 0, pin_hreg(pin_slot(d->reg)), pin_hreg(pin_slot(d->reg)));
+            return 1;
+        }
         int rd = pin_hreg(pin_slot(d->reg)), rs = pin_hreg(pin_slot(s->reg));
         int right = insn->op == OCERZ_OP_SHRD;
         if (need) a64_mov_reg(b, 0, JT0, rd);
@@ -14350,7 +14354,10 @@ static int emit_shiftd32(A64Buf *b, const X86Insn *insn, uint64_t need)
         return 1;
     }
     if (need) return 0;
-    if (!cl && icnt == 0) return 1;
+    if (!cl && icnt == 0) {
+        if (!dmem) a64_mov_reg(b, 0, JT0, JT0), emit_gpr_wr(b, JT0, d->reg);
+        return 1;
+    }
     uint32_t *zero = NULL;
     if (cl) {
         emit_gpr_rd(b, 0, JT2, OCERZ_RCX);
@@ -14381,7 +14388,15 @@ static int emit_shiftd32(A64Buf *b, const X86Insn *insn, uint64_t need)
         a64_mov_reg(b, 0, JT0, JT0);
         emit_gpr_wr(b, JT0, d->reg);
     }
-    if (zero) a64_patch_cbz(zero, a64_label(b));
+    if (zero) {
+        a64_patch_cbz(zero, a64_label(b));
+        /* CL & 31 == 0: the value is unchanged, but a 32-bit register destination
+           is still written, zero-extending the 64-bit register */
+        if (!dmem && pin_slot(d->reg) >= 0) {
+            int rd = pin_hreg(pin_slot(d->reg));
+            a64_mov_reg(b, 0, rd, rd);
+        }
+    }
     return 1;
 }
 
@@ -14429,8 +14444,13 @@ static int emit_shiftd(A64Buf *b, const X86Insn *insn, uint64_t need)
     int sf = d->size == 8;
     unsigned bits = (unsigned)d->size * 8;
     unsigned cnt = (unsigned)c->imm & (sf ? 63u : 31u);
-    if (cnt == 0) return 1;
     int rd = pin_hreg(pin_slot(d->reg)), rs = pin_hreg(pin_slot(s->reg));
+    if (cnt == 0) {
+        /* count 0 leaves the value, but a 32-bit destination still zero-extends
+           into the 64-bit register (hardware; the BiNit dataset) */
+        if (!sf) a64_mov_reg(b, 0, rd, rd);
+        return 1;
+    }
     if (insn->op == OCERZ_OP_SHRD) a64_extr(b, sf, rd, rs, rd, (int)cnt);
     else                           a64_extr(b, sf, rd, rd, rs, (int)(bits - cnt));
     return 1;
@@ -15896,8 +15916,12 @@ static int emit_rmw_mem(A64Buf *b, const X86Insn *insn, uint64_t need,
         a64_csel(b, 1, JT2, rs, JT0, A64_EQ);
         if (need) emit_defer_flags(b, ocerz_cc_pack(OCERZ_CC_SUB, size, 0), acc, JT0);
         if (size == 8) a64_csel(b, 1, hax, hax, JT0, A64_EQ);
-        else if (size == 4) a64_csel(b, 1, hax, acc, JT0, A64_EQ);
-        else { a64_csel(b, 1, JT1, acc, JT0, A64_EQ); a64_bfi(b, 1, hax, JT1, 0, size * 8); }
+        else if (size == 4) {
+            /* equal: the accumulator keeps its full 64-bit value; not equal:
+               the 32-bit memory value replaces eax, zero-extended into RAX */
+            a64_mov_reg(b, 0, JT1, JT0);
+            a64_csel(b, 1, hax, hax, JT1, A64_EQ);
+        } else { a64_csel(b, 1, JT1, acc, JT0, A64_EQ); a64_bfi(b, 1, hax, JT1, 0, size * 8); }
         break;
     }
     case OCERZ_OP_CMP: have_new = 0; break;
