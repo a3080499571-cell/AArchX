@@ -1372,6 +1372,19 @@ _Static_assert(PSC_N == OCERZ_PSC_COLS, "a PSC column per retire generation");
 #define PSC_EMPTY_RIP UINT64_MAX
 static JitPscEnt *g_psc_pool;
 static size_t g_psc_used, g_psc_cap;
+/* Every 4 MB pool chunk mmap'd; jit_arena_reset_locked munmaps them at a flush (a chunk was leaked when the
+ * pool rolled over). */
+static void **g_psc_pools;
+static size_t g_n_psc_pools, g_cap_psc_pools;
+static void psc_release_pools(void)
+{
+    for (size_t i = 0; i < g_n_psc_pools; i++)
+        munmap(g_psc_pools[i], (size_t)1 << 22);
+    g_n_psc_pools = 0;
+    g_psc_pool = NULL;
+    g_psc_used = 0;
+    g_psc_cap = 0;
+}
 static JitPscEnt **g_psc_tables;
 static size_t g_n_psc_tables, g_cap_psc_tables;
 static void tc_note(const uint32_t *at, int kind, int form, uint64_t arg)
@@ -1495,6 +1508,13 @@ static JitPscEnt *psc_alloc(void)
         size_t bytes = (size_t)1 << 22;
         void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
         if (p == MAP_FAILED) return NULL;
+        if (g_n_psc_pools == g_cap_psc_pools) {
+            size_t ncap = g_cap_psc_pools ? g_cap_psc_pools * 2 : 8;
+            void **nv = (void **)realloc(g_psc_pools, ncap * sizeof *nv);
+            if (!nv) { munmap(p, bytes); return NULL; }
+            g_psc_pools = nv; g_cap_psc_pools = ncap;
+        }
+        g_psc_pools[g_n_psc_pools++] = p;
         g_psc_pool = (JitPscEnt *)p; g_psc_used = 0; g_psc_cap = bytes / sizeof(JitPscEnt);
     }
     JitPscEnt *t = &g_psc_pool[g_psc_used];
@@ -32415,7 +32435,7 @@ static void jit_arena_reset_locked(OcerzJit *jit)
     g_n_ras_cells = 0;
     g_ras_slot_n = 0;
     g_n_psc_tables = 0;
-    g_psc_used = 0;
+    psc_release_pools();
     jit->stop_blocks = NULL;
     jit->dispatch_stub = NULL;
     jit->dispatch_stub32 = NULL;
