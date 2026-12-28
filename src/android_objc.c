@@ -167,6 +167,36 @@ static const char *oc_type_lookup(void *cls, void *sel)
     return NULL;
 }
 
+/* The host runtime (Machlator) keeps no type encoding for the methods it
+   registers itself: method_getTypeEncoding answers the placeholder "v@:" for
+   every class method not registered by the guest (the guest's own methods are
+   covered by the registrar cache above).  A "v@:" that way describes no
+   arguments at all: the bridge would call objc_msgSend as v(pp) and drop
+   them.  Fall back to the selector: every colon is one argument, and the
+   arguments / result are integers (or pointers, which the identity guest map
+   passes through unchanged).  A method with a floating-point or structure
+   argument or result is still mis-called; nothing here can tell. */
+static int signature_from_placeholder(void *sel, char *notation, int cap)
+{
+    const char *name = (const char *)sel;
+    int n = 0;
+    for (const char *p = name; p && *p; p++)
+        if (*p == ':')
+            n++;
+    if (n > 16 || cap < 4 + n + 2)
+        return -1;
+    char *o = notation;
+    *o++ = 'l';
+    *o++ = '(';
+    *o++ = 'p';
+    *o++ = 'p';
+    for (int i = 0; i < n; i++)
+        *o++ = 'l';
+    *o++ = ')';
+    *o = 0;
+    return 0;
+}
+
 /* The ABI signature of the method `sel` of the object `recv`, as a notation in
    `notation`.  Returns 0 on success, -1 when the method or its encoding is not
    available (the caller then falls back to a generic signature). */
@@ -185,6 +215,8 @@ static int signature_for_class(void *cls, void *sel, char *notation, int cap)
     }
     if (!types || !*types)
         return -1;
+    if (strcmp(types, "v@:") == 0)
+        return signature_from_placeholder(sel, notation, cap);
     return ocerz_android_objc_notation(types, notation, (size_t)cap, NULL) == 0 ? 0 : -1;
 }
 
