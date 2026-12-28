@@ -49,9 +49,7 @@
 64bit/ui64_to_f32.exe
 64bit/ui64_to_f64.exe
 64bit/xcpt4.exe
-benchmark/coremark32.exe
 benchmark/coremark64.exe
-benchmark/zasm_benchmarks32.exe
 benchmark/zasm_benchmarks64.exe
 misc/FPChess/fpchess.exe
 misc/MultiWorldDemo/MultiWorldDemo.exe

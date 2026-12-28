@@ -20,6 +20,23 @@ FILE *ocerz_stderr;
 #include <string.h>
 #include <stdint.h>
 
+#define FOPS_MAX 512
+static char g_fop_key[FOPS_MAX][64];
+static int g_fop_cnt[FOPS_MAX];
+static int g_fop_n;
+static void fop_note(const char *m)
+{
+    if (!m || !*m) m = "?";
+    for (int i = 0; i < g_fop_n; i++)
+        if (strcmp(g_fop_key[i], m) == 0) { g_fop_cnt[i]++; return; }
+    if (g_fop_n < FOPS_MAX) {
+        strncpy(g_fop_key[g_fop_n], m, sizeof g_fop_key[0] - 1);
+        g_fop_key[g_fop_n][sizeof g_fop_key[0] - 1] = 0;
+        g_fop_cnt[g_fop_n] = 1;
+        g_fop_n++;
+    }
+}
+
 static const char *SKIP_MNEM[] = {
     "enter", "xlatb", "inb", "inl", "inw", "outb", "outl", "outw",
     "insb", "insl", "insw", "outsb", "outsl", "outsw",
@@ -78,20 +95,25 @@ int main(int argc, char **argv)
         }
         total++;
         if (rc != OCERZ_OK) {
+            fop_note(mnem);
             bad_rc++; fail++;
             if (fail <= 30) printf("FAIL-RC addr=%llx rc=%d mnem=%s bytes=%s\n", addr, rc, mnem, hex);
             continue;
         }
         if (ins.len != n) {
+            fop_note(mnem);
             bad_len++; fail++;
             if (fail <= 30) printf("FAIL-LEN addr=%llx exp=%zu got=%u mnem=%s bytes=%s\n", addr, n, ins.len, mnem, hex);
             continue;
         }
         if (ins.rip != addr) {
+            fop_note(mnem);
             bad_rip++; fail++;
             if (fail <= 30) printf("FAIL-RIP addr=%llx got=%llx mnem=%s bytes=%s\n", addr, (unsigned long long)ins.rip, mnem, hex);
         }
     }
+    for (int i = 0; i < g_fop_n; i++)
+        printf("FAILOP %s %d\n", g_fop_key[i], g_fop_cnt[i]);
     printf("TOTAL %d FAIL %d (rc=%d len=%d rip=%d) SKIPPED %d\n", total, fail, bad_rc, bad_len, bad_rip, skipped);
     return fail ? 1 : 0;
 }
