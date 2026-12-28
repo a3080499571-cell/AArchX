@@ -1277,6 +1277,34 @@ static int g_no_chain;
 static int g_no_jcclink;
 
 static int g_no_xlive;
+/* Counter-based tier trigger: a backward edge (poll) decrements OcerzCPU.tier_budget; at 0 it leaves for the
+ * dispatcher, which calls ocerz_jit_tier_feed with the block's host address.  No sampler thread, no signal. */
+#define TIER_TICK_MAX 8
+static uint32_t *g_tier_tick_site[TIER_TICK_MAX];
+static uint64_t g_tier_tick_rip[TIER_TICK_MAX];
+static int g_n_tier_tick;
+static uint32_t *g_loop_entry;
+static uint64_t g_blk_last_rip;   /* rip of the last x86 insn of the block being emitted */
+static uint32_t *g_loop_tick;      /* self-loop tick stub of the block being emitted (NULL: none) */
+static uint32_t *g_tier_self_slow, *g_tier_self_back;
+static uint32_t *loop_jump_target(void) { return g_loop_tick ? g_loop_tick : g_loop_entry; }
+static int tier_tick_on(void)
+{
+#if defined(__APPLE__)
+    return 0;   /* macOS keeps its sampler-driven tier (src/vm.c tier_sampler_main) */
+#else
+    static int on = -1;
+    if (on < 0)
+        on = ocerz_jit_tier_on() && !getenv("OCERZ_NO_TIER_COUNTER");
+    return on;
+#endif
+}
+static int tier_budget_init(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("OCERZ_TIER_BUDGET"); v = e ? atoi(e) : (1 << 20); if (v < 16) v = 16; }
+    return v;
+}
 
 static int g_no_jccfuse;
 
@@ -1504,7 +1532,6 @@ static void ras_cell_register(void **cell)
 
 static uint64_t g_self_rip;
 static uint32_t *g_body_entry;
-static uint32_t *g_loop_entry;
 static uint32_t *g_stop_patch;
 /*
  * ---- hot and cold ----
@@ -17910,13 +17937,19 @@ static int fused_jcc_cond(const X86Insn *producer, const X86Insn *jcc)
     return jcc->cc < 16 ? cmp_cond[jcc->cc] : -1;
 }
 
-static uint32_t *cond_short_site(uint32_t *to_taken, int taken_rec, int body_edge)
+static uint32_t *cond_short_site(uint32_t *to_taken, int taken_rec, int body_edge, int poll)
 {
+    /* A backward edge with the tier tick in its chain tail must go through the tail (the tick sits before the
+     * chain patch); a direct short link would skip the counter. */
+    if (poll && tier_tick_on() && !g_xlat_mode32 && body_edge)
+        return NULL;
     return (taken_rec || !body_edge || g_l0_dirty) ? NULL : to_taken;
 }
 
 static int side_stub_has_work(int k)
 {
+    if (tier_tick_on() && !g_xlat_mode32 && g_side[k].taken <= g_side[k].jcc_rip && g_side[k].taken <= g_blk_last_rip)
+        return 1;   /* the tick in its chain tail must not be short-linked past */
     if (g_side[k].rec) return 1;
     if (g_side[k].fpb >= 0 && g_side[k].fpb_chk) return 1;
     for (int r = 0; r < 16; r++)
@@ -18498,7 +18531,7 @@ static int emit_cmp_test_jcc(A64Buf *b, const X86Insn *producer,
         g_jcc_edge[0].pin_class = body_edge ? (uint8_t)edge_class : 0;
         g_jcc_edge[1].target_rip = taken;
         g_jcc_edge[1].patch_b = pb_taken;
-        g_jcc_edge[1].cond_site = cond_short_site(to_taken, taken_rec, body_edge);
+        g_jcc_edge[1].cond_site = cond_short_site(to_taken, taken_rec, body_edge, taken <= g_self_rip);
         g_jcc_edge[1].kind = body_edge ? EDGE_BODY : EDGE_XBLOCK;
         g_jcc_edge[1].pin_class = body_edge ? (uint8_t)edge_class : 0;
         g_n_jcc_edges = 2;
@@ -18520,13 +18553,13 @@ static int emit_cmp_test_jcc(A64Buf *b, const X86Insn *producer,
     }
     g_stop_patch = a64_label(b);
     if (test_bit >= 0 && tb_ok) {
-        if (jcc->cc == OCERZ_CC_E) a64_tbz(b, test_rn, test_bit, (int32_t)(g_loop_entry - g_stop_patch));
-        else                       a64_tbnz(b, test_rn, test_bit, (int32_t)(g_loop_entry - g_stop_patch));
+        if (jcc->cc == OCERZ_CC_E) a64_tbz(b, test_rn, test_bit, (int32_t)(loop_jump_target() - g_stop_patch));
+        else                       a64_tbnz(b, test_rn, test_bit, (int32_t)(loop_jump_target() - g_stop_patch));
     } else if (cbz_rn >= 0) {
-        if (jcc->cc == OCERZ_CC_E) a64_cbz(b, cbz_sf, cbz_rn, (int32_t)(g_loop_entry - g_stop_patch));
-        else                       a64_cbnz(b, cbz_sf, cbz_rn, (int32_t)(g_loop_entry - g_stop_patch));
+        if (jcc->cc == OCERZ_CC_E) a64_cbz(b, cbz_sf, cbz_rn, (int32_t)(loop_jump_target() - g_stop_patch));
+        else                       a64_cbnz(b, cbz_sf, cbz_rn, (int32_t)(loop_jump_target() - g_stop_patch));
     } else
-        a64_bcond(b, taken_cond, (int32_t)(g_loop_entry - g_stop_patch));
+        a64_bcond(b, taken_cond, (int32_t)(loop_jump_target() - g_stop_patch));
     stop_flush_note();
     l0_fixed_fallthrough(b);
     fpb_emit_exit_check(b);
@@ -18660,7 +18693,7 @@ static int emit_incdec_jcc(A64Buf *b, const X86Insn *producer,
         !ENV_ON("OCERZ_NO_INCDEC_LOOP")) {
         l0_fixed_backedge(b);
         g_stop_patch = a64_label(b);
-        a64_bcond(b, taken_cond, (int32_t)(g_loop_entry - g_stop_patch));
+        a64_bcond(b, taken_cond, (int32_t)(loop_jump_target() - g_stop_patch));
         stop_flush_note();
         l0_fixed_fallthrough(b);
         fpb_emit_exit_check(b);
@@ -18708,7 +18741,7 @@ static int emit_incdec_jcc(A64Buf *b, const X86Insn *producer,
     g_jcc_edge[0].pin_class = body_edge ? (uint8_t)edge_class : 0;
     g_jcc_edge[1].target_rip = taken;
     g_jcc_edge[1].patch_b = pb_taken;
-    g_jcc_edge[1].cond_site = cond_short_site(to_taken, taken_rec, body_edge);
+    g_jcc_edge[1].cond_site = cond_short_site(to_taken, taken_rec, body_edge, taken <= g_self_rip);
     g_jcc_edge[1].kind = body_edge ? EDGE_BODY : EDGE_XBLOCK;
     g_jcc_edge[1].pin_class = body_edge ? (uint8_t)edge_class : 0;
     g_n_jcc_edges = 2;
@@ -18832,7 +18865,7 @@ static int emit_arith_incdec_jcc(A64Buf *b, const X86Insn *arith,
     g_jcc_edge[0].pin_class = body_edge ? (uint8_t)edge_class : 0;
     g_jcc_edge[1].target_rip = taken;
     g_jcc_edge[1].patch_b = pb_taken;
-    g_jcc_edge[1].cond_site = cond_short_site(to_taken, taken_rec, body_edge);
+    g_jcc_edge[1].cond_site = cond_short_site(to_taken, taken_rec, body_edge, taken <= g_self_rip);
     g_jcc_edge[1].kind = body_edge ? EDGE_BODY : EDGE_XBLOCK;
     g_jcc_edge[1].pin_class = body_edge ? (uint8_t)edge_class : 0;
     g_n_jcc_edges = 2;
@@ -18934,7 +18967,7 @@ static int emit_logic_jmp_incdec_jcc(A64Buf *b, const X86Insn *logic,
     g_jcc_edge[0].pin_class = body_edge ? (uint8_t)edge_class : 0;
     g_jcc_edge[1].target_rip = taken;
     g_jcc_edge[1].patch_b = pb_taken;
-    g_jcc_edge[1].cond_site = cond_short_site(to_taken, taken_rec, body_edge);
+    g_jcc_edge[1].cond_site = cond_short_site(to_taken, taken_rec, body_edge, taken <= g_self_rip);
     g_jcc_edge[1].kind = body_edge ? EDGE_BODY : EDGE_XBLOCK;
     g_jcc_edge[1].pin_class = body_edge ? (uint8_t)edge_class : 0;
     g_n_jcc_edges = 2;
@@ -19215,7 +19248,7 @@ static int emit_ifconv_diamond(A64Buf *b, const X86Insn *test,
         ? taken_cond : A64_INV(taken_cond);
     l0_fixed_backedge(b);
     g_stop_patch = a64_label(b);
-    a64_bcond(b, self_cond, (int32_t)(g_loop_entry - g_stop_patch));
+    a64_bcond(b, self_cond, (int32_t)(loop_jump_target() - g_stop_patch));
     stop_flush_note();
     l0_fixed_fallthrough(b);
     fpb_emit_exit_check(b);
@@ -19269,7 +19302,7 @@ static int emit_jcc(A64Buf *b, const X86Insn *insn, uint32_t **epilogue_sites, i
     if (self_loop && direct >= 0) {
         l0_fixed_backedge(b);
         g_stop_patch = a64_label(b);
-        a64_bcond(b, direct, (int32_t)(g_loop_entry - g_stop_patch));
+        a64_bcond(b, direct, (int32_t)(loop_jump_target() - g_stop_patch));
         stop_flush_note();
         l0_fixed_fallthrough(b);
         fpb_emit_exit_check(b);
@@ -19305,7 +19338,7 @@ static int emit_jcc(A64Buf *b, const X86Insn *insn, uint32_t **epilogue_sites, i
         a64_subs_reg(b, 1, A64_ZR, JT0, JT1, 0);
         l0_fixed_backedge(b);
         g_stop_patch = a64_label(b);
-        a64_bcond(b, A64_EQ, (int32_t)(g_loop_entry - g_stop_patch));
+        a64_bcond(b, A64_EQ, (int32_t)(loop_jump_target() - g_stop_patch));
         stop_flush_note();
         l0_fixed_fallthrough(b);
         fpb_emit_exit_check(b);
@@ -19355,7 +19388,7 @@ static int emit_jcc(A64Buf *b, const X86Insn *insn, uint32_t **epilogue_sites, i
         g_jcc_edge[0].pin_class = body_edge ? (uint8_t)edge_class : 0;
         g_jcc_edge[1].target_rip = taken;
         g_jcc_edge[1].patch_b = pb_taken;
-        g_jcc_edge[1].cond_site = cond_short_site(to_taken, 0, body_edge);
+        g_jcc_edge[1].cond_site = cond_short_site(to_taken, 0, body_edge, taken <= g_self_rip);
         g_jcc_edge[1].kind = body_edge ? EDGE_BODY : EDGE_XBLOCK;
         g_jcc_edge[1].pin_class = body_edge ? (uint8_t)edge_class : 0;
         g_n_jcc_edges = 2;
@@ -19388,7 +19421,7 @@ static int emit_jmp(A64Buf *b, const X86Insn *insn, uint32_t **epilogue_sites, i
     if (!g_no_chain && g_loop_entry && target == g_self_rip) {
         l0_fixed_backedge(b);
         g_stop_patch = a64_label(b);
-        a64_b(b, (int32_t)(g_loop_entry - g_stop_patch));
+        a64_b(b, (int32_t)(loop_jump_target() - g_stop_patch));
         stop_flush_note();
         l0_fixed_fallthrough(b);
         fpb_emit_exit_check(b);
@@ -22454,6 +22487,15 @@ static uint32_t *emit_body_chain_tail(A64Buf *b, uint64_t target_rip, int poll,
         a64_ldr(b, 4, JT1, 20, INT_OFF);
         intr = a64_label(b);
         a64_cbnz(b, 0, JT1, 0);
+    }
+    if ((poll || target_rip <= g_blk_last_rip) && tier_tick_on() && !g_xlat_mode32 && g_n_tier_tick < TIER_TICK_MAX) {
+        a64_ldr(b, 4, JT1, 20, (uint32_t)offsetof(OcerzCPU, tier_budget));
+        a64_sub_imm(b, 0, JT1, JT1, 1);
+        a64_str(b, 4, JT1, 20, (uint32_t)offsetof(OcerzCPU, tier_budget));
+        g_tier_tick_site[g_n_tier_tick] = a64_label(b);
+        a64_cbz(b, 0, JT1, 0);
+        g_tier_tick_rip[g_n_tier_tick] = target_rip;
+        g_n_tier_tick++;
     }
     uint32_t *patch_b = a64_label(b);
     a64_b(b, 0);
@@ -26743,6 +26785,9 @@ static JitBlock *translate(OcerzJit *jit, uint64_t rip, int mode32)
 static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
 {
     g_xlat_mode32 = mode32;
+    g_n_tier_tick = 0;
+    g_loop_tick = NULL;
+    g_tier_self_slow = g_tier_self_back = NULL;
     g_cont_h = NULL;
     g_place_pro = NULL;
     g_place_pro_w = 0;
@@ -27419,6 +27464,24 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
                 g_isl_floor = g_isl_was = jit->hot_isl;
             }
         }
+        if (!g_place_pro && !g_split && tier_tick_on() && !g_xlat_mode32 && n > 0) {
+            const X86Insn *st = &blk->insns[n - 1];
+            int selfj = (st->op == OCERZ_OP_JCC || st->op == OCERZ_OP_JMP) && st->nops == 1 &&
+                        st->ops[0].kind == OCERZ_OPK_IMM && st->ops[0].imm == rip;
+            if (selfj) {
+                uint32_t *skip = a64_label(&b);
+                a64_b(&b, 0);
+                g_loop_tick = a64_label(&b);
+                a64_ldr(&b, 4, JT1, 20, (uint32_t)offsetof(OcerzCPU, tier_budget));
+                a64_sub_imm(&b, 0, JT1, JT1, 1);
+                a64_str(&b, 4, JT1, 20, (uint32_t)offsetof(OcerzCPU, tier_budget));
+                g_tier_self_slow = a64_label(&b);
+                a64_cbz(&b, 0, JT1, 0);
+                g_tier_self_back = a64_label(&b);
+                a64_b(&b, 0);
+                a64_patch_b(skip, a64_label(&b));
+            }
+        }
         g_body_entry = g_place_pro || g_split ? entry : a64_label(&b);
         emit_reload_mem_base(&b);
         body_noreload = a64_label(&b);
@@ -27485,6 +27548,14 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
         if (g_llh_n)
             emit_low_hoist_setup(&b, 1);
         g_loop_entry = a64_label(&b);
+        if (g_loop_tick && g_tier_self_back) {
+            a64_patch_b(g_tier_self_back, g_loop_entry);
+            if (g_n_tier_tick < TIER_TICK_MAX) {
+                g_tier_tick_site[g_n_tier_tick] = g_tier_self_slow;
+                g_tier_tick_rip[g_n_tier_tick] = rip;
+                g_n_tier_tick++;
+            }
+        }
         if (g_llh_n) {
             emit_low_hoist_setup(&b, 0);
             emit_low_hoist_index_check(&b);
@@ -27514,6 +27585,7 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
 
     JitFaultFlagRecipe fault_recipes[JIT_MAX_BLOCK_INSNS];
     int n_fault_recipes = build_fault_flag_recipes(blk->insns, n, fault_recipes);
+    g_blk_last_rip = n > 0 ? blk->insns[n - 1].rip : rip;
     blk->insn_off = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
 
     uint64_t seam_seed = OCERZ_FL_ALL;
@@ -28637,6 +28709,16 @@ promo_push_fallthrough:
         a64_b(&b, 0);
         a64_patch_cbz(loop_poll_exit, poll_stub);
     }
+    for (int ti = 0; ti < g_n_tier_tick; ti++) {
+        uint32_t *tier_stub = a64_label(&b);
+        a64_mov_imm64(&b, JT0, g_tier_tick_rip[ti]);
+        a64_str(&b, 8, JT0, 20, RIP_OFF);
+        a64_mov_imm64(&b, 0, OCERZ_STEP_PROFILE);
+        epi_sites[n_epi++] = a64_label(&b);
+        a64_b(&b, 0);
+        a64_patch_cbz(g_tier_tick_site[ti], tier_stub);
+    }
+    g_n_tier_tick = 0;
 
     uint32_t *chain_tail_lbl = NULL;
     uint32_t *chain_patch_b = NULL;
@@ -33111,6 +33193,14 @@ int ocerz_jit_step(struct OcerzVM *vm, OcerzCPU *cpu)
     }
     uint64_t gen = __atomic_load_n(&g_flush_gen, __ATOMIC_SEQ_CST);
     JitBlock *b = cache_lookup(jit, cpu->rip, cpu->mode32);
+    if (__builtin_expect(cpu->tier_budget == 0, 0) && tier_tick_on()) {
+        cpu->tier_budget = (uint32_t)tier_budget_init();
+        if (b) {
+            const void *pc = (const void *)(b->hot ? (const void *)b->hot : (const void *)b->code);
+            ocerz_jit_tier_feed(vm, &pc, 1);
+            b = cache_lookup(jit, cpu->rip, cpu->mode32);
+        }
+    }
     if (b && __builtin_expect(tier_stress(), 0) && !b->tier && !cpu->mode32 && b->pin_class == 3 && b->code &&
         !g_sr && ++b->tier_defer == 2) {
         int did = 0;

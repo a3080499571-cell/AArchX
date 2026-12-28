@@ -176,6 +176,10 @@ typedef struct OcerzCPU {
     void *sig_stop_blk[OCERZ_SIG_STOP_MAX];
     uint64_t sig_stop_rip[OCERZ_SIG_STOP_MAX];
     uint64_t sr_gen;            /* the single runner's mode generation this thread runs code of (src/jit.c) */
+    /* Counter-based tier trigger (src/jit.c, "two tiers"): loop back edges decrement it; at 0 the block
+     * exits to the dispatcher, which feeds the block to ocerz_jit_tier_feed. 0 on a fresh CPU. */
+    uint32_t tier_budget;
+    uint32_t tier_budget_pad;
 } OcerzCPU;
 
 #define OCERZ_RAS_SIZE 256
