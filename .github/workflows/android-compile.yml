@@ -332,6 +332,14 @@ jobs:
           "$OUT/test_imports" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_imp" | tee imports.txt
           grep -q "exit code 5" imports.txt
           echo "IMPORTS OK"
+          # coupling self-check: 600 distinct imports (> the old 256-stub page); the guest calls
+          # _host_500 from its entry and must get host_val(7)=8 back.
+          clang -target aarch64-linux-gnu -O2 -o "$OUT/test_many_imports" tests/android/test_many_imports.c -ldl
+          clang -target x86_64-apple-macos11 -c tests/android/src/x86_many_imp.s -o "$OUT/x86_many_imp.o"
+          ld64.lld -arch x86_64 -platform_version macos 10.11 10.11 -e _start -undefined dynamic_lookup -o "$OUT/x86_many_imp" "$OUT/x86_many_imp.o"
+          "$OUT/test_many_imports" "$OUT/libocerz.so" "$OUT/x86_many_imp" | tee many_imports.txt
+          grep -q "MANY IMPORTS OK" many_imports.txt
+          echo "MANY IMPORTS OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_bulk" tests/android/test_bulk.c -ldl
           "$OUT/test_bulk" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_imp" | tee bulk.txt
           grep -q "bulk: ok=500" bulk.txt

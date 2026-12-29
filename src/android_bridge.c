@@ -96,8 +96,15 @@ int ocerz_android_bridge_register_named(const char *name, const void *fn, const 
     if (!fn || !notation || entries_reserve() != 0)
         return -1;
     struct android_bridge_entry *e = &g_entries[g_entries_n];
-    if (ocerz_abi_parse(notation, &e->sig) != 0)
+    if (ocerz_abi_parse(notation, &e->sig) != 0) {
+        static int said;
+        if (said < 64) {
+            said++;
+            fprintf(stderr, "ocerz: bridge register failed: %s notation '%s'\n",
+                    name ? name : "?", notation);
+        }
         return -1;
+    }
     e->fn = fn;
     e->notation = strdup(notation);
     e->name = name ? strdup(name) : NULL;

@@ -42,6 +42,18 @@
 #include <string.h>
 #include <unistd.h>
 
+/* An import the bridge cannot resolve is left on its __stub_helper thunk: a
+   call goes through dyld_stub_binder's GOT slot (0) to rip 0.  Print the first
+   names so the log says what is missing. */
+static int g_unbound_logged;
+static void log_unbound(const char *name)
+{
+    if (g_unbound_logged >= 64)
+        return;
+    g_unbound_logged++;
+    fprintf(stderr, "ocerz: unbound import: %s\n", name ? name : "?");
+}
+
 #define ANDROID_STUB_BYTES 16
 /* One stub per bound import.  A 256-entry page was enough for the small test
    images but not for a real game: Hue's __la_symbol_ptr alone has 878 slots and
@@ -253,6 +265,7 @@ static void chained_walk_chain(const uint8_t *data, size_t size, uint32_t import
             if (!chained_import_at(data, size, imports_off, symbols_off, imports_count, imports_format,
                                    ordinal, &imp)) {
                 (*unknown)++;
+                log_unbound("?chained ordinal");
             } else {
                 uint64_t val = 0;
                 uint64_t dylib = ocerz_android_dylib_lookup(imp.name);
@@ -274,6 +287,7 @@ static void chained_walk_chain(const uint8_t *data, size_t size, uint32_t import
                     (*bound)++;
                 } else {
                     (*unknown)++;
+                    log_unbound(imp.name);
                 }
             }
         } else {                                      /* rebase */
@@ -716,6 +730,7 @@ int ocerz_android_bind_imports_at(const char *path, uint64_t add_slide, int *unk
             int entry_no = ocerz_android_bridge_lookup(name);
             if (entry_no < 0) {
                 unknown++;
+                log_unbound(name);
                 continue;
             }
             if (s->is_stub)
