@@ -43,6 +43,14 @@
 #include <unistd.h>
 
 #define ANDROID_STUB_BYTES 16
+/* One stub per bound import.  A 256-entry page was enough for the small test
+   images but not for a real game: Hue's __la_symbol_ptr alone has 878 slots and
+   its total indirect-symbol table 1887 entries.  Past the cap stub_for returned
+   0 and the binding loop stopped, leaving the rest of the lazy pointers on
+   their __stub_helper thunks -> jmp [dyld_stub_binder] (0) -> rip=0.  The table
+   is a contiguous mapping; 8192 stubs = 128 KiB. */
+#define ANDROID_STUB_MAX 8192
+#define ANDROID_STUB_MAP (ANDROID_STUB_MAX * ANDROID_STUB_BYTES)
 
 const void *ocerz_android_bridge_lookup_data(const char *name);
 int ocerz_android_bridge_lookup(const char *name);
@@ -65,18 +73,18 @@ static int g_stub_next;
 static void stub_page_writable(uint64_t page)
 {
     uint64_t pages[64];
-    ocerz_mem_disarm_range(page, page + 0x1000, pages, 64);
+    ocerz_mem_disarm_range(page, page + ANDROID_STUB_MAP, pages, 64);
 }
 
 static uint64_t stub_for(int entry_no)
 {
     if (!g_stub_page) {
-        g_stub_page = ocerz_map_anywhere(0x1000, 7 /* RWX */);
+        g_stub_page = ocerz_map_anywhere(ANDROID_STUB_MAP, 7 /* RWX */);
         if (!g_stub_page)
             return 0;
         g_stub_next = 0;
     }
-    if (g_stub_next >= 256)
+    if (g_stub_next >= ANDROID_STUB_MAX)
         return 0;
     int slot = g_stub_next++;
     stub_page_writable(g_stub_page);
@@ -531,7 +539,7 @@ int ocerz_android_bind_imports_at(const char *path, uint64_t add_slide, int *unk
     if (g_stub_page) {
         g_stub_next = 0;
         stub_page_writable(g_stub_page);
-        ocerz_jit_invalidate_range(ocerz_vm_process(), g_stub_page, 0x1000);
+        ocerz_jit_invalidate_range(ocerz_vm_process(), g_stub_page, ANDROID_STUB_MAP);
     }
     int fd = open(path, O_RDONLY);
     if (fd < 0)
