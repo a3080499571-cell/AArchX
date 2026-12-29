@@ -273,6 +273,31 @@ int ocerz_android_bridge_lookup(const char *name)
     return -1;
 }
 
+/* Dynamic resolution hook: a name the table has no entry for can be offered to
+   the host, which resolves it with its own tables, its lazy provider (OpenGL
+   entry points) and its unresolved-symbol fallback (the same pipeline the arm64
+   loader uses).  The host's resolver callback registers the answer as a new
+   bridge entry.  Machlator sets it from x86_bridge.cpp. */
+typedef void *(*ocerz_android_bridge_resolve_fn)(const char *name, const char **notation_out);
+static ocerz_android_bridge_resolve_fn g_host_resolve;
+
+void ocerz_android_bridge_set_resolver(ocerz_android_bridge_resolve_fn fn)
+{
+    g_host_resolve = fn;
+}
+
+int ocerz_android_bridge_lookup_or_resolve(const char *name)
+{
+    int e = ocerz_android_bridge_lookup(name);
+    if (e >= 0 || !g_host_resolve || !name)
+        return e;
+    const char *notation = NULL;
+    void *fn = g_host_resolve(name, &notation);
+    if (!fn)
+        return -1;
+    return ocerz_android_bridge_register_named(name, fn, notation ? notation : "l(LLLLLL)");
+}
+
 int ocerz_android_bridge_count(void)
 {
     return g_entries_n;

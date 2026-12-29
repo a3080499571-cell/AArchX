@@ -66,6 +66,7 @@ static void log_unbound(const char *name)
 
 const void *ocerz_android_bridge_lookup_data(const char *name);
 int ocerz_android_bridge_lookup(const char *name);
+int ocerz_android_bridge_lookup_or_resolve(const char *name);
 int ocerz_android_bridge_register_named(const char *name, const void *fn, const char *notation);
 uint64_t ocerz_android_dylib_lookup(const char *name);
 
@@ -276,7 +277,7 @@ static void chained_walk_chain(const uint8_t *data, size_t size, uint32_t import
                     if (ds) {
                         val = (uint64_t)(uintptr_t)ds;
                     } else {
-                        int entry_no = ocerz_android_bridge_lookup(imp.name);
+                        int entry_no = ocerz_android_bridge_lookup_or_resolve(imp.name);
                         if (entry_no >= 0)
                             val = stub_for(entry_no);
                     }
@@ -731,7 +732,7 @@ int ocerz_android_bind_imports_at(const char *path, uint64_t add_slide, int *unk
                 bound++;
                 continue;
             }
-            int entry_no = ocerz_android_bridge_lookup(name);
+            int entry_no = ocerz_android_bridge_lookup_or_resolve(name);
             if (entry_no < 0) {
                 unknown++;
                 log_unbound(name);
@@ -805,7 +806,7 @@ int ocerz_android_bind_imports_at(const char *path, uint64_t add_slide, int *unk
                                         if (data)
                                             val = (uint64_t)(uintptr_t)data;
                                         else {
-                                            int entry_no = ocerz_android_bridge_lookup(name);
+                                            int entry_no = ocerz_android_bridge_lookup_or_resolve(name);
                                             if (entry_no >= 0)
                                                 val = stub_for(entry_no);
                                         }
@@ -844,7 +845,7 @@ int ocerz_android_bind_imports_at(const char *path, uint64_t add_slide, int *unk
                                             if (data)
                                                 val = (uint64_t)(uintptr_t)data;
                                             else {
-                                                int entry_no = ocerz_android_bridge_lookup(name);
+                                                int entry_no = ocerz_android_bridge_lookup_or_resolve(name);
                                                 if (entry_no >= 0)
                                                     val = stub_for(entry_no);
                                             }
