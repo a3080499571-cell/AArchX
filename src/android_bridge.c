@@ -42,7 +42,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define ANDROID_BRIDGE_MAX 4096
+/* The function table grows by doubling up to this cap.  Machlator registers its
+   whole Darwin symbol table (5567 names): with 4096 the last 1022 were refused
+   (entries_reserve() returned -1) and the guest's imports of them (_pthread_*,
+   _printf, ...) stayed unbound -> __stub_helper -> rip 0. */
+#define ANDROID_BRIDGE_MAX 65536
 
 struct android_bridge_entry {
     const void *fn;
