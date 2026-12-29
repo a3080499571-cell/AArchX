@@ -278,7 +278,7 @@ int ocerz_android_bridge_lookup(const char *name)
    entry points) and its unresolved-symbol fallback (the same pipeline the arm64
    loader uses).  The host's resolver callback registers the answer as a new
    bridge entry.  Machlator sets it from x86_bridge.cpp. */
-typedef void *(*ocerz_android_bridge_resolve_fn)(const char *name, const char **notation_out);
+typedef void *(*ocerz_android_bridge_resolve_fn)(const char *name, const char **notation_out, int *is_data);
 static ocerz_android_bridge_resolve_fn g_host_resolve;
 
 void ocerz_android_bridge_set_resolver(ocerz_android_bridge_resolve_fn fn)
@@ -292,9 +292,20 @@ int ocerz_android_bridge_lookup_or_resolve(const char *name)
     if (e >= 0 || !g_host_resolve || !name)
         return e;
     const char *notation = NULL;
-    void *fn = g_host_resolve(name, &notation);
+    int is_data = 0;
+    void *fn = g_host_resolve(name, &notation, &is_data);
     if (!fn)
         return -1;
+    /* -2: the name is a data symbol (an ObjC class object, a constant): it goes
+       into the data table and the caller re-reads it with lookup_data.  Binding
+       it as a function would hand the guest a stub address where it expects a
+       pointer (Hue's _OBJC_CLASS_$_NSTableView became ScreenSelectorTableView's
+       superclass -> class_addMethod crashed on it). */
+    if (is_data) {
+        if (ocerz_android_bridge_register_data(name, fn) >= 0)
+            return -2;
+        return -1;
+    }
     return ocerz_android_bridge_register_named(name, fn, notation ? notation : "l(LLLLLL)");
 }
 

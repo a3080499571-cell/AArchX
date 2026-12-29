@@ -274,13 +274,15 @@ static void chained_walk_chain(const uint8_t *data, size_t size, uint32_t import
                     val = dylib;
                 } else {
                     const void *ds = ocerz_android_bridge_lookup_data(imp.name);
-                    if (ds) {
-                        val = (uint64_t)(uintptr_t)ds;
-                    } else {
+                    if (!ds) {
                         int entry_no = ocerz_android_bridge_lookup_or_resolve(imp.name);
-                        if (entry_no >= 0)
+                        if (entry_no == -2)
+                            ds = ocerz_android_bridge_lookup_data(imp.name);
+                        else if (entry_no >= 0)
                             val = stub_for(entry_no);
                     }
+                    if (ds)
+                        val = (uint64_t)(uintptr_t)ds;
                 }
                 if (val) {
                     val = (uint64_t)((int64_t)val + addend + imp.addend);
@@ -733,6 +735,13 @@ int ocerz_android_bind_imports_at(const char *path, uint64_t add_slide, int *unk
                 continue;
             }
             int entry_no = ocerz_android_bridge_lookup_or_resolve(name);
+            if (entry_no == -2) {
+                /* resolved as data: the slot holds the address */
+                const void *d2 = ocerz_android_bridge_lookup_data(name);
+                if (d2 && !s->is_stub) { ocerz_st(slot, 8, (uint64_t)(uintptr_t)d2); bound++; }
+                if (s->is_stub || !d2) continue;
+                continue;
+            }
             if (entry_no < 0) {
                 unknown++;
                 log_unbound(name);
@@ -803,13 +812,15 @@ int ocerz_android_bind_imports_at(const char *path, uint64_t add_slide, int *unk
                                         val = dylib_sym;
                                     else {
                                         const void *data = ocerz_android_bridge_lookup_data(name);
-                                        if (data)
-                                            val = (uint64_t)(uintptr_t)data;
-                                        else {
+                                        if (!data) {
                                             int entry_no = ocerz_android_bridge_lookup_or_resolve(name);
-                                            if (entry_no >= 0)
+                                            if (entry_no == -2)
+                                                data = ocerz_android_bridge_lookup_data(name);
+                                            else if (entry_no >= 0)
                                                 val = stub_for(entry_no);
                                         }
+                                        if (data)
+                                            val = (uint64_t)(uintptr_t)data;
                                     }
                                     if (val) {
                                         ocerz_st(slot, 8, val);
