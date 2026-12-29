@@ -340,6 +340,17 @@ jobs:
           "$OUT/test_many_imports" "$OUT/libocerz.so" "$OUT/x86_many_imp" | tee many_imports.txt
           grep -q "MANY IMPORTS OK" many_imports.txt
           echo "MANY IMPORTS OK"
+          # universal (i386 + x86_64) wrapper around the same slice: a real game (Hue) is a fat
+          # binary; the android_* file readers must use the x86_64 slice offset, not return early
+          python3 - "$OUT/x86_many_imp" "$OUT/x86_many_imp_fat" <<'PY'
+          import struct, sys
+          d = open(sys.argv[1], 'rb').read(); off = 0x1000
+          fat = struct.pack('>II', 0xcafebabe, 2) + struct.pack('>iiIII', 7, 3, 0x800, 16, 12) + struct.pack('>iiIII', 0x01000007, 3, off, len(d), 12)
+          open(sys.argv[2], 'wb').write(fat.ljust(off, b'\0') + d)
+          PY
+          "$OUT/test_many_imports" "$OUT/libocerz.so" "$OUT/x86_many_imp_fat" | tee many_imports_fat.txt
+          grep -q "MANY IMPORTS OK" many_imports_fat.txt
+          echo "MANY IMPORTS FAT OK"
           clang -target aarch64-linux-gnu -O2 -o "$OUT/test_bulk" tests/android/test_bulk.c -ldl
           "$OUT/test_bulk" "$OUT/libocerz.so" "$PWD/tests/android/data/x86_imp" | tee bulk.txt
           grep -q "bulk: ok=500" bulk.txt

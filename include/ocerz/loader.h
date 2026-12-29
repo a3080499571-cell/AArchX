@@ -23,6 +23,9 @@ typedef struct OcerzImage {
 
 int ocerz_load_image(const char *path, OcerzImage *img);
 
+/* File offset of the x86_64 slice (0 for a thin Mach-O; fat_arch.offset for a universal one). */
+int ocerz_macho_slice_off(int fd, uint64_t *slice_off);
+
 /* Load a dylib the same way but the image's own vmaddr base is chosen for it
    (ocerz_map_anywhere): a dylib's segments start at vmaddr 0, which cannot be
    mapped where they say.  Returns OCERZ_OK and fills img; entry is 0 (a dylib

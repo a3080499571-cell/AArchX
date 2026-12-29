@@ -974,14 +974,16 @@ int ocerz_android_objc_fix_selrefs(const char *path, uint64_t slide)
     int fd = open(path, O_RDONLY);
     if (fd < 0)
         return 0;
+    uint64_t slice = 0;
     struct mach_header_64 mh;
-    if (read(fd, &mh, sizeof mh) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu)
+    if (ocerz_macho_slice_off(fd, &slice) != OCERZ_OK ||
+        pread(fd, &mh, sizeof mh, (off_t)slice) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu)
         { close(fd); return 0; }
 
     int rewritten = 0;
     uint8_t *cmds = (uint8_t *)malloc(mh.sizeofcmds);
     if (!cmds) { close(fd); return 0; }
-    if (pread(fd, cmds, mh.sizeofcmds, (off_t)sizeof mh) != (ssize_t)mh.sizeofcmds) {
+    if (pread(fd, cmds, mh.sizeofcmds, (off_t)(slice + sizeof mh)) != (ssize_t)mh.sizeofcmds) {
         free(cmds); close(fd); return 0;
     }
     uint32_t at = 0;
@@ -1031,14 +1033,16 @@ static int objc_find_section(const char *path, const char *want, uint64_t *addr,
     int fd = open(path, O_RDONLY);
     if (fd < 0)
         return -1;
+    uint64_t slice = 0;
     struct mach_header_64 mh;
-    if (read(fd, &mh, sizeof mh) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu) {
+    if (ocerz_macho_slice_off(fd, &slice) != OCERZ_OK ||
+        pread(fd, &mh, sizeof mh, (off_t)slice) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu) {
         close(fd);
         return -1;
     }
     uint8_t *cmds = (uint8_t *)malloc(mh.sizeofcmds);
     if (!cmds) { close(fd); return -1; }
-    if (pread(fd, cmds, mh.sizeofcmds, (off_t)sizeof mh) != (ssize_t)mh.sizeofcmds) {
+    if (pread(fd, cmds, mh.sizeofcmds, (off_t)(slice + sizeof mh)) != (ssize_t)mh.sizeofcmds) {
         free(cmds); close(fd); return -1;
     }
     int found = -1;
@@ -1487,14 +1491,16 @@ int ocerz_android_objc_register_classes(const char *path, uint64_t slide)
     int fd = open(path, O_RDONLY);
     if (fd < 0)
         return 0;
+    uint64_t slice = 0;
     struct mach_header_64 mh;
-    if (read(fd, &mh, sizeof mh) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu) {
+    if (ocerz_macho_slice_off(fd, &slice) != OCERZ_OK ||
+        pread(fd, &mh, sizeof mh, (off_t)slice) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu) {
         close(fd);
         return 0;
     }
     uint8_t *cmds = (uint8_t *)malloc(mh.sizeofcmds);
     if (!cmds) { close(fd); return 0; }
-    if (pread(fd, cmds, mh.sizeofcmds, (off_t)sizeof mh) != (ssize_t)mh.sizeofcmds) {
+    if (pread(fd, cmds, mh.sizeofcmds, (off_t)(slice + sizeof mh)) != (ssize_t)mh.sizeofcmds) {
         free(cmds); close(fd); return 0;
     }
 

@@ -458,14 +458,16 @@ int ocerz_android_tlv_register(const OcerzImage *img)
     int fd = open(img->path, O_RDONLY);
     if (fd < 0)
         return 0;
+    uint64_t slice = 0;
     struct mach_header_64 mh;
-    if (read(fd, &mh, sizeof mh) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu) {
+    if (ocerz_macho_slice_off(fd, &slice) != OCERZ_OK ||
+        pread(fd, &mh, sizeof mh, (off_t)slice) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu) {
         close(fd);
         return 0;
     }
     uint8_t *cmds = (uint8_t *)malloc(mh.sizeofcmds);
     if (!cmds) { close(fd); return -1; }
-    if (pread(fd, cmds, mh.sizeofcmds, (off_t)sizeof mh) != (ssize_t)mh.sizeofcmds) {
+    if (pread(fd, cmds, mh.sizeofcmds, (off_t)(slice + sizeof mh)) != (ssize_t)mh.sizeofcmds) {
         free(cmds); close(fd); return -1;
     }
     close(fd);
@@ -558,15 +560,17 @@ int ocerz_android_bind_imports_at(const char *path, uint64_t add_slide, int *unk
     int fd = open(path, O_RDONLY);
     if (fd < 0)
         return -1;
+    uint64_t slice = 0;
     struct mach_header_64 mh;
-    if (read(fd, &mh, sizeof mh) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu ||
+    if (ocerz_macho_slice_off(fd, &slice) != OCERZ_OK ||
+        pread(fd, &mh, sizeof mh, (off_t)slice) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu ||
         mh.cputype != 0x01000007u) {
         close(fd);
         return 0;
     }
     uint8_t *cmds = (uint8_t *)malloc(mh.sizeofcmds);
     if (!cmds) { close(fd); return -1; }
-    if (pread(fd, cmds, mh.sizeofcmds, (off_t)sizeof mh) != (ssize_t)mh.sizeofcmds) {
+    if (pread(fd, cmds, mh.sizeofcmds, (off_t)(slice + sizeof mh)) != (ssize_t)mh.sizeofcmds) {
         free(cmds); close(fd); return -1;
     }
 
@@ -663,7 +667,7 @@ int ocerz_android_bind_imports_at(const char *path, uint64_t add_slide, int *unk
        indirect-symbol binding below would overwrite a __got slot before the
        chain walk could read its `next` field. */
     if (chained_off && chained_size)
-        apply_chained_fixups(path, slide + add_slide, chained_off, chained_size, &bound, &unknown);
+        apply_chained_fixups(path, slide + add_slide, chained_off + (uint32_t)slice, chained_size, &bound, &unknown);
     if (!have_sym || !have_dsym || symt.nsyms == 0 || dsymt.nindirectsyms == 0 || nsecs == 0) {
         if (unknown_out)
             *unknown_out = unknown;
@@ -675,10 +679,10 @@ int ocerz_android_bind_imports_at(const char *path, uint64_t add_slide, int *unk
     char *strs = (char *)malloc(symt.strsize);
     uint32_t *indirect = (uint32_t *)malloc((size_t)dsymt.nindirectsyms * sizeof *indirect);
     if (!syms || !strs || !indirect ||
-        pread(fd, syms, (size_t)symt.nsyms * sizeof *syms, symt.symoff) !=
+        pread(fd, syms, (size_t)symt.nsyms * sizeof *syms, (off_t)(slice + symt.symoff)) !=
             (ssize_t)((size_t)symt.nsyms * sizeof *syms) ||
-        pread(fd, strs, symt.strsize, symt.stroff) != (ssize_t)symt.strsize ||
-        pread(fd, indirect, (size_t)dsymt.nindirectsyms * sizeof *indirect, dsymt.indirectsymoff) !=
+        pread(fd, strs, symt.strsize, (off_t)(slice + symt.stroff)) != (ssize_t)symt.strsize ||
+        pread(fd, indirect, (size_t)dsymt.nindirectsyms * sizeof *indirect, (off_t)(slice + dsymt.indirectsymoff)) !=
             (ssize_t)((size_t)dsymt.nindirectsyms * sizeof *indirect)) {
         free(syms); free(strs); free(indirect);
         close(fd);
@@ -754,7 +758,7 @@ int ocerz_android_bind_imports_at(const char *path, uint64_t add_slide, int *unk
         if (bb) {
             int fd2 = open(path, O_RDONLY);
             if (fd2 >= 0) {
-                if (pread(fd2, bb, bind_size, (off_t)bind_off) == (ssize_t)bind_size) {
+                if (pread(fd2, bb, bind_size, (off_t)(slice + bind_off)) == (ssize_t)bind_size) {
                     const uint8_t *p = bb, *end = bb + bind_size;
                     int seg = -1, ordinal = 0, type = 0;
                     uint64_t off = 0;

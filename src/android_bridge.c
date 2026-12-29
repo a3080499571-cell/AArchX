@@ -706,10 +706,12 @@ static int find_section(const char *path, uint64_t slide, const char *want, uint
     int fd = open(path, O_RDONLY);
     if (fd < 0)
         return 0;
+    uint64_t slice = 0;
     struct mach_header_64 mh;
-    if (read(fd, &mh, sizeof mh) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu) { close(fd); return 0; }
+    if (ocerz_macho_slice_off(fd, &slice) != OCERZ_OK ||
+        pread(fd, &mh, sizeof mh, (off_t)slice) != (ssize_t)sizeof mh || mh.magic != 0xfeedfacfu) { close(fd); return 0; }
     uint8_t *cmds = (uint8_t *)malloc(mh.sizeofcmds);
-    if (!cmds || pread(fd, cmds, mh.sizeofcmds, (off_t)sizeof mh) != (ssize_t)mh.sizeofcmds) {
+    if (!cmds || pread(fd, cmds, mh.sizeofcmds, (off_t)(slice + sizeof mh)) != (ssize_t)mh.sizeofcmds) {
         free(cmds); close(fd); return 0;
     }
     close(fd);

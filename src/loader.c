@@ -290,6 +290,36 @@ static int select_fat_slice(int fd, uint32_t magic, uint64_t *slice_off)
     return OCERZ_EFORMAT;
 }
 
+/* The file offset of the x86_64 Mach-O slice: 0 for a thin 64-bit Mach-O,
+   the fat_arch offset for a universal file.  For callers outside this file
+   (android_imports.c, android_objc.c, android_dylib.c, android_bridge.c,
+   android_run.c) that open the image path themselves and read its load
+   commands / symbol tables: without this a universal main executable (Hue:
+   i386 + x86_64) failed the thin `magic == MH_MAGIC_64` test and every one
+   of them returned 0 silently. */
+int ocerz_macho_slice_off(int fd, uint64_t *slice_off)
+{
+    if (!slice_off)
+        return OCERZ_EFORMAT;
+    uint32_t magic = 0;
+    if (read_exact(fd, &magic, sizeof magic, 0) != OCERZ_OK)
+        return OCERZ_EFORMAT;
+    if (magic == FAT_MAGIC || magic == FAT_CIGAM ||
+        magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64) {
+        uint64_t off = 0;
+        int r = select_fat_slice(fd, magic, &off);
+        if (r != OCERZ_OK)
+            return r;
+        *slice_off = off;
+        return OCERZ_OK;
+    }
+    if (magic == MH_MAGIC_64) {
+        *slice_off = 0;
+        return OCERZ_OK;
+    }
+    return OCERZ_EFORMAT;
+}
+
 static int load_image_common(const char *path, OcerzImage *img, int dylib)
 {
     int fd = open(path, O_RDONLY);
